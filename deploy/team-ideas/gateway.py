@@ -151,42 +151,49 @@ LOGIN_HTML = '''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{brand} · Private Preview</title>
+  <title>Access</title>
   <style>
-    :root {{ --ink:#101828; --text:#243044; --muted:#667085; --line:#d9e1ee; --blue:#3157d5; --green:#13875b; --bg:#f6f8fc; --card:#ffffff; }}
+    :root {{ color-scheme:light dark; --navy:#0b1b2e; --green:#159b63; --bg:#f4f7f6; --surface:#ffffff; --line:#cfd9d5; --placeholder:#66756f; --error-bg:#fff7ed; --error:#9a4f00; --error-line:#efc98f; }}
     * {{ box-sizing:border-box; }}
-    body {{ margin:0; min-height:100vh; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text); background:radial-gradient(circle at 20% 0%,#edf3ff 0,#f7f8fb 34%,#f7f8fb 100%); display:grid; place-items:center; padding:24px; }}
-    .shell {{ width:min(500px,100%); }}
-    .mark {{ width:54px; height:54px; border-radius:16px; background:linear-gradient(135deg,#111827,#2442a7); color:white; display:grid; place-items:center; font:900 17px ui-monospace,"SF Mono",Menlo,monospace; box-shadow:0 18px 44px rgba(29,41,57,.12); margin:0 auto 18px; }}
-    .card {{ background:rgba(255,255,255,.9); border:1px solid var(--line); border-radius:24px; padding:32px; box-shadow:0 24px 80px rgba(29,41,57,.12); backdrop-filter:blur(16px); }}
-    .eyebrow {{ color:var(--blue); text-transform:uppercase; letter-spacing:.16em; font:800 11px ui-monospace,"SF Mono",Menlo,monospace; text-align:center; margin-bottom:10px; }}
-    h1 {{ margin:0; color:var(--ink); font-size:clamp(34px,8vw,52px); line-height:.95; letter-spacing:-.06em; text-align:center; }}
-    p {{ margin:16px auto 26px; color:var(--muted); line-height:1.55; text-align:center; max-width:36ch; font-weight:600; }}
+    html, body {{ min-height:100%; }}
+    body {{ margin:0; min-height:100dvh; display:grid; place-items:center; padding:24px; background:var(--bg); font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }}
+    .shell {{ width:min(360px,100%); }}
+    .mark {{ display:block; width:96px; height:auto; margin:0 auto 34px; }}
+    .mark-neutral {{ fill:var(--navy); }}
+    .mark-accent {{ fill:var(--green); }}
     form {{ display:grid; gap:12px; }}
-    label {{ font:800 12px ui-monospace,"SF Mono",Menlo,monospace; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; }}
-    input {{ width:100%; border:1px solid var(--line); background:#fff; border-radius:16px; padding:16px 17px; font-size:18px; outline:none; color:var(--ink); }}
-    input:focus {{ border-color:var(--blue); box-shadow:0 0 0 4px rgba(49,87,213,.12); }}
-    button {{ border:0; border-radius:16px; background:#101828; color:white; font-weight:900; font-size:16px; padding:16px 20px; cursor:pointer; }}
-    button:hover {{ background:var(--blue); }}
-    .error {{ background:#fff7ed; color:#b86b00; border:1px solid #f4d6a6; padding:12px 14px; border-radius:14px; font-weight:800; text-align:center; margin-bottom:14px; }}
-    .foot {{ margin-top:16px; color:#8a94a6; font-size:12px; text-align:center; }}
+    .sr-only {{ position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }}
+    input {{ width:100%; min-height:58px; border:1px solid var(--line); background:var(--surface); border-radius:14px; padding:15px 17px; color:var(--navy); font:600 17px/1.2 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; outline:none; box-shadow:0 8px 30px rgb(11 27 46 / .06); }}
+    input::placeholder {{ color:var(--placeholder); opacity:1; }}
+    input:focus {{ border-color:var(--green); box-shadow:0 0 0 4px rgb(21 155 99 / .14),0 8px 30px rgb(11 27 46 / .07); }}
+    button {{ min-height:56px; border:0; border-radius:14px; background:var(--navy); color:#f8fafc; font:800 16px/1 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; cursor:pointer; transition:background-color .16s ease,transform .08s ease; }}
+    button:hover {{ background:#123152; }}
+    button:focus-visible {{ outline:3px solid rgb(21 155 99 / .34); outline-offset:3px; }}
+    button:active {{ transform:translateY(1px); }}
+    .error {{ margin:0 0 12px; border:1px solid var(--error-line); border-radius:12px; padding:11px 13px; background:var(--error-bg); color:var(--error); font-size:14px; font-weight:700; text-align:center; }}
+    @media (prefers-color-scheme:dark) {{
+      :root {{ --navy:#f1f5f9; --green:#22c77a; --bg:#091421; --surface:#102236; --line:#31465b; --placeholder:#aab7c4; --error-bg:#2c1b11; --error:#ffc277; --error-line:#6a4525; }}
+      button {{ background:#f1f5f9; color:#0b1b2e; }}
+      button:hover {{ background:#dce5ed; }}
+      input {{ box-shadow:0 10px 34px rgb(0 0 0 / .18); }}
+    }}
+    @media (prefers-reduced-motion:reduce) {{ button {{ transition:none; }} }}
   </style>
 </head>
 <body>
   <main class="shell">
-    <div class="mark">SD</div>
-    <section class="card">
-      <div class="eyebrow">Private trading desk preview</div>
-      <h1>{brand}</h1>
-      <p>Private preview for invited friends. Enter the shared access code to view the mockup.</p>
-      {error}
-      <form method="post" action="/login">
-        <label for="code">Access code</label>
-        <input id="code" name="code" type="password" autocomplete="current-password" autofocus>
-        <button type="submit">Open Signal Desk</button>
-      </form>
-    </section>
-    <div class="foot">Research mockup only · no live trading connection</div>
+    <svg class="mark" viewBox="0 0 190 155" role="img" aria-label="Private access">
+      <circle class="mark-accent" cx="24" cy="128" r="13"/>
+      <rect class="mark-neutral" x="58" y="91" width="28" height="50" rx="14"/>
+      <rect class="mark-neutral" x="102" y="52" width="28" height="89" rx="14"/>
+      <rect class="mark-accent" x="146" y="12" width="28" height="129" rx="14"/>
+    </svg>
+    {error}
+    <form method="post" action="/login">
+      <label class="sr-only" for="code">Access code</label>
+      <input id="code" name="code" type="password" autocomplete="current-password" placeholder="Access code" autofocus>
+      <button type="submit">Submit</button>
+    </form>
   </main>
 </body>
 </html>'''

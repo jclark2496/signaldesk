@@ -128,6 +128,22 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(body["status"], "deleted")
         self.assertEqual(self.gateway.read_team_ideas()["ideas"], [])
 
+    def test_login_page_is_anonymous_and_minimal(self):
+        with urllib.request.urlopen(self.base + "/login", timeout=3) as response:
+            html = response.read().decode("utf-8")
+        self.assertIn("<title>Access</title>", html)
+        self.assertIn('aria-label="Private access"', html)
+        self.assertIn('placeholder="Access code"', html)
+        self.assertIn('<button type="submit">Submit</button>', html)
+        for identifying_copy in [
+            "Signal Desk",
+            "Private trading desk preview",
+            "Private preview for invited friends",
+            "Research mockup only",
+            "Open Signal Desk",
+        ]:
+            self.assertNotIn(identifying_copy, html)
+
 
 class GatewaySecurityAndRefreshTests(unittest.TestCase):
     def setUp(self):
