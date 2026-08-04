@@ -54,7 +54,7 @@ class ScannerLaneTests(unittest.TestCase):
         second = copy.deepcopy(requested)
         second["ticker"] = "YYYY"
         second["team_idea"] = {**second["team_idea"], "ticker": "YYYY"}
-        selected, protected = self.scan.select_candidates([*normals, requested, second], 2)
+        selected, protected = self.scan.select_candidates([*normals, requested, second], [], 2)
         self.assertEqual({row["ticker"] for row in selected}, {"AAA", "BBB", "ZZZZ", "YYYY"})
         self.assertEqual({row["ticker"] for row in protected}, {"ZZZZ", "YYYY"})
 

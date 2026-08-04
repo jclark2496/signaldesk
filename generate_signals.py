@@ -952,6 +952,10 @@ def build_candidate(seed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     gate = apply_quality_gate(seed)
     decision = apply_decision_layer(seed, gate)
     scored = score_candidate(seed)
+    desk_lane = seed.get("desk_lane")
+    lists = list(scored.lists)
+    if desk_lane in {"core", "on_deck"} and desk_lane not in lists:
+        lists.append(desk_lane)
     candidate = {
         "company": seed["company"],
         "price": seed.get("price", "-"),
@@ -969,7 +973,8 @@ def build_candidate(seed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         "catalyst": seed.get("catalyst", "Needs catalyst review"),
         "catalyst_detail": deepcopy(seed.get("catalyst_detail", {})),
         "sector": seed.get("sector", "market"),
-        "list": scored.lists,
+        "list": lists,
+        "desk_lane": desk_lane,
         "rank": scored.ranks,
         "why": seed.get("why_seed", "Needs review."),
         "doNot": seed.get("main_trap", "No trade until risk is defined."),
@@ -997,6 +1002,8 @@ def rank_key(kind: str, ticker: str, candidate: dict[str, Any]) -> tuple[Any, ..
     Warnings prioritize risk/discipline names over merely low-quality candidates.
     """
     rec_priority = {"buy": 0, "trim": 1, "wait": 2, "no": 3}.get(candidate.get("recClass"), 2)
+    if kind in {"core", "on_deck"}:
+        return (rec_priority, -int(candidate.get("dayScore", candidate.get("score", 0))), ticker)
     if kind == "swing":
         return (-int(candidate.get("swingScore", candidate.get("score", 0))), rec_priority, ticker)
     if kind == "avoid":
@@ -1009,7 +1016,7 @@ def rank_key(kind: str, ticker: str, candidate: dict[str, Any]) -> tuple[Any, ..
 def recalculate_ranks(data: dict[str, dict[str, Any]]) -> None:
     for candidate in data.values():
         candidate["rank"] = {}
-    for kind in ["day", "swing", "friend", "avoid"]:
+    for kind in ["core", "on_deck", "day", "swing", "friend", "avoid"]:
         items = [(ticker, c) for ticker, c in data.items() if kind in c.get("list", [])]
         items.sort(key=lambda item: rank_key(kind, item[0], item[1]))
         for idx, (_ticker, candidate) in enumerate(items, start=1):
@@ -1025,8 +1032,8 @@ def default_list_for_regime(regime: dict[str, Any] | None) -> str:
 
 
 def choose_default_list_and_ticker(data: dict[str, dict[str, Any]], regime: dict[str, Any] | None) -> tuple[str, str]:
-    desired = default_list_for_regime(regime)
-    for kind in [desired, "day", "swing", "avoid", "friend"]:
+    desired = "core" if any("core" in candidate.get("list", []) for candidate in data.values()) else default_list_for_regime(regime)
+    for kind in [desired, "day", "swing", "avoid", "on_deck", "friend"]:
         items = [(ticker, c) for ticker, c in data.items() if kind in c.get("list", [])]
         if items:
             items.sort(key=lambda item: rank_key(kind, item[0], item[1]))
@@ -1128,6 +1135,11 @@ def validate_candidate(ticker: str, c: dict[str, Any]) -> list[str]:
     errors = [f"{ticker}: missing {key}" for key in required if key not in c or c[key] in (None, "")]
     if not c.get("list"):
         errors.append(f"{ticker}: must belong to at least one list")
+    desk_lane = c.get("desk_lane")
+    if desk_lane not in {None, "core", "on_deck", "team_idea"}:
+        errors.append(f"{ticker}: invalid desk_lane")
+    if desk_lane in {"core", "on_deck"} and desk_lane not in c.get("list", []):
+        errors.append(f"{ticker}: {desk_lane} membership missing from lists")
     if not isinstance(c.get("score"), int) or not 0 <= c["score"] <= 100:
         errors.append(f"{ticker}: score must be 0-100 int")
     if "Invalidation" not in c.get("plan", {}):
@@ -1156,6 +1168,27 @@ def validate_feed(feed: dict[str, Any]) -> None:
         errors.extend(validate_candidate(ticker, candidate))
         if ticker not in feed.get("smartData", {}):
             errors.append(f"{ticker}: missing smartData")
+    roster = feed.get("desk_roster")
+    if str(feed.get("version", "")).endswith("persistent-roster") and not roster:
+        errors.append("persistent-roster feed missing desk_roster")
+    elif roster:
+        core = roster.get("core")
+        on_deck_limit = roster.get("on_deck_limit")
+        if roster.get("version") != 1 or not isinstance(core, list) or not core:
+            errors.append("desk_roster must contain a version-1 Core list")
+        elif not isinstance(on_deck_limit, int) or isinstance(on_deck_limit, bool) or on_deck_limit < 0:
+            errors.append("desk_roster has invalid on_deck_limit")
+        else:
+            data = feed.get("data", {})
+            missing_core = roster.get("missing_core") or []
+            analyzed_core = roster.get("analyzed_core") or []
+            candidate_core = {ticker for ticker, candidate in data.items() if candidate.get("desk_lane") == "core"}
+            expected_core = set(core) - set(missing_core)
+            if not set(missing_core).issubset(core) or candidate_core != expected_core or set(analyzed_core) != expected_core:
+                errors.append("desk_roster Core coverage does not match candidate lanes")
+            on_deck_count = sum(1 for candidate in data.values() if candidate.get("desk_lane") == "on_deck")
+            if on_deck_count > on_deck_limit:
+                errors.append("desk_roster On Deck capacity exceeded")
     if errors:
         raise ValueError("Feed validation failed:\n- " + "\n- ".join(errors))
 
@@ -1196,15 +1229,17 @@ def generate(
                 f"The trade still depends on {d['recLine']} and the risk line: {d['plan'].get('Invalidation', 'risk not defined')}."
             )
 
-    default_list, default_ticker = choose_default_list_and_ticker(data, seed_feed.get("market_regime", {}))
-    desk_note = build_desk_note(data, seed_feed.get("market_regime", {}), default_list, default_ticker)
+    market_regime = deepcopy(seed_feed.get("market_regime", {}))
+    default_list, default_ticker = choose_default_list_and_ticker(data, market_regime)
+    market_regime["default_view"] = default_list.replace("_", " ")
+    desk_note = build_desk_note(data, market_regime, default_list, default_ticker)
 
     scanner_seed = str(seed_feed.get("version", "")).startswith("scan-")
     feed = {
-        "version": "1.17.0-decision-layer" if scanner_seed and live_regime else "1.4.0" if live_regime else "1.2.0" if live_prices else "1.1.0",
+        "version": "1.18.0-persistent-roster" if scanner_seed and live_regime else "1.4.0" if live_regime else "1.2.0" if live_prices else "1.1.0",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": (
-            "universe_scan.py scan-v1 + intraday-chart-series-v1 + no-trade-desk-note-v1 + quality-gate-v1 + decision-v1 + catalyst-classification-v2 + event-risk-calendar + intraday-vwap-opening-range + support-resistance-rr + yahoo-price-volume + market-sector-regime"
+            "universe_scan.py scan-v1 + persistent-core-roster-v1 + intraday-chart-series-v1 + no-trade-desk-note-v1 + quality-gate-v1 + decision-v1 + catalyst-classification-v2 + event-risk-calendar + intraday-vwap-opening-range + support-resistance-rr + yahoo-price-volume + market-sector-regime"
             if scanner_seed and live_regime
             else
             "generate_signals.py seeded-v1 + yahoo-price-volume + market-sector-regime"
@@ -1213,13 +1248,14 @@ def generate(
             if live_prices
             else "generate_signals.py seeded-v1"
         ),
-        "market_regime": seed_feed.get("market_regime", {}),
+        "market_regime": market_regime,
         "desk_note": desk_note,
         "default_list": default_list,
         "default_ticker": default_ticker,
         "data": data,
         "smartData": smart_context,
         "team_ideas": deepcopy(seed_feed.get("team_ideas", {})),
+        "desk_roster": deepcopy(seed_feed.get("desk_roster", {})),
         "price_volume_snapshot": str(price_snapshot) if live_prices and price_snapshot else None,
         "market_regime_snapshot": str(regime_snapshot) if live_regime and regime_snapshot else None,
     }

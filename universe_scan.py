@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_OUT = ROOT / "candidate_universe.json"
 DEFAULT_SNAPSHOT = ROOT / "universe_scan_snapshot.json"
 DEFAULT_TEAM_IDEAS = ROOT / "team_ideas.json"
+DEFAULT_DESK_ROSTER = ROOT / "desk_roster.json"
 TEAM_IDEA_TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
 
 STARTER_UNIVERSE = [
@@ -94,6 +95,26 @@ def load_team_ideas(path: Path) -> dict[str, dict[str, Any]]:
     return ideas
 
 
+def load_desk_roster(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise ValueError(f"Desk roster not found: {path}")
+    payload = json.loads(path.read_text())
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        raise ValueError("Desk roster must use version 1")
+    raw_core = payload.get("core")
+    if not isinstance(raw_core, list) or not 1 <= len(raw_core) <= 20:
+        raise ValueError("Desk roster must contain 1 to 20 Core tickers")
+    core = [str(ticker).strip().upper() for ticker in raw_core]
+    if any(not TEAM_IDEA_TICKER.fullmatch(ticker) for ticker in core):
+        raise ValueError("Desk roster contains an invalid Core ticker")
+    if len(set(core)) != len(core):
+        raise ValueError("Desk roster contains duplicate Core tickers")
+    on_deck_limit = payload.get("on_deck_limit")
+    if not isinstance(on_deck_limit, int) or isinstance(on_deck_limit, bool) or not 0 <= on_deck_limit <= 20:
+        raise ValueError("Desk roster on_deck_limit must be an integer from 0 to 20")
+    return {"version": 1, "core": core, "on_deck_limit": on_deck_limit}
+
+
 def attach_team_idea(seed: dict[str, Any], idea: dict[str, Any]) -> dict[str, Any]:
     seed["team_idea"] = dict(idea)
     seed["lists"] = list(dict.fromkeys([*(seed.get("lists") or []), "friend"]))
@@ -105,19 +126,43 @@ def attach_team_idea(seed: dict[str, Any], idea: dict[str, Any]) -> dict[str, An
     return seed
 
 
-def select_candidates(seeds: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def select_candidates(seeds: list[dict[str, Any]], core_tickers: list[str], on_deck_limit: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    by_ticker: dict[str, dict[str, Any]] = {}
+    for seed in seeds:
+        ticker = seed["ticker"]
+        existing = by_ticker.get(ticker)
+        if existing is None or (seed.get("team_idea") and not existing.get("team_idea")):
+            by_ticker[ticker] = seed
     ranked = sorted(
-        seeds,
+        by_ticker.values(),
         key=lambda seed: (
             -(seed["score_inputs"]["volume"] + seed["score_inputs"]["trend"] + seed["score_inputs"]["technical"]),
             seed["ticker"],
         ),
     )
-    discovered = [seed for seed in ranked if not seed.get("team_idea")][:limit]
     requested = [seed for seed in ranked if seed.get("team_idea")]
-    selected_by_ticker = {seed["ticker"]: seed for seed in discovered}
+    core_set = set(core_tickers)
+    core_by_ticker = {seed["ticker"]: seed for seed in ranked if seed["ticker"] in core_set}
+    core = []
+    for ticker in core_tickers:
+        seed = core_by_ticker.get(ticker)
+        if seed:
+            seed["desk_lane"] = "core"
+            core.append(seed)
+    discovered = []
+    if on_deck_limit:
+        for seed in ranked:
+            if seed["ticker"] in core_by_ticker or seed.get("team_idea"):
+                continue
+            seed["desk_lane"] = "on_deck"
+            discovered.append(seed)
+            if len(discovered) == on_deck_limit:
+                break
+    selected_by_ticker = {seed["ticker"]: seed for seed in [*core, *discovered]}
     for seed in requested:
-        selected_by_ticker[seed["ticker"]] = seed
+        if seed["ticker"] not in selected_by_ticker:
+            seed["desk_lane"] = "team_idea"
+            selected_by_ticker[seed["ticker"]] = seed
     return list(selected_by_ticker.values()), requested
 
 
@@ -912,13 +957,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Scan a starter universe into Signal Desk seed candidates")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--snapshot", type=Path, default=DEFAULT_SNAPSHOT)
-    parser.add_argument("--limit", type=int, default=18)
+    parser.add_argument("--limit", type=int, help="Total Core + On Deck target; defaults to the roster configuration")
     parser.add_argument("--universe", nargs="*", default=STARTER_UNIVERSE)
     parser.add_argument("--team-ideas", type=Path, default=DEFAULT_TEAM_IDEAS)
+    parser.add_argument("--roster", type=Path, default=DEFAULT_DESK_ROSTER)
     args = parser.parse_args()
 
+    roster = load_desk_roster(args.roster)
+    core_tickers = roster["core"]
+    total_limit = args.limit if args.limit is not None else len(core_tickers) + roster["on_deck_limit"]
+    if total_limit < len(core_tickers):
+        parser.error(f"--limit must be at least the {len(core_tickers)} configured Core tickers")
+    on_deck_limit = total_limit - len(core_tickers)
     team_ideas = load_team_ideas(args.team_ideas)
-    scan_universe = list(dict.fromkeys([*args.universe, *team_ideas.keys()]))
+    scan_universe = list(dict.fromkeys([*args.universe, *core_tickers, *team_ideas.keys()]))
     results: dict[str, Any] = {}
     news_results: dict[str, Any] = {}
     intraday_results: dict[str, Any] = {}
@@ -956,18 +1008,19 @@ def main() -> int:
                 errors[f"{ticker}:intraday"] = str(intraday_exc)
             # Keep broad liquid candidates that are moving, trading above avg volume, or structurally interesting.
             # Team Ideas are protected requests: analyze them even when they miss the broad discovery filter.
-            if ticker in {"SPY", "QQQ", "IWM", "SOXX", "XLK", "XLF", "XLE", "XBI"} and not idea:
+            if ticker in {"SPY", "QQQ", "IWM", "SOXX", "XLK", "XLF", "XLE", "XBI"} and not idea and ticker not in core_tickers:
                 continue
             qualifies = abs(c["day_change_pct"]) >= 0.7 or (c.get("rel_volume") or 0) >= 1.1 or c["above_20d"]
-            if qualifies or idea:
+            if qualifies or idea or ticker in core_tickers:
                 seed = build_seed_candidate(c, catalyst, intraday, event_risk, news)
                 seeds.append(attach_team_idea(seed, idea) if idea else seed)
         except Exception as exc:  # noqa: BLE001
             errors[ticker] = str(exc)
         time.sleep(0.08)
 
-    # Keep the desk-sized discovery pool, then append every valid Team Idea regardless of rank.
-    seeds, requested = select_candidates(seeds, args.limit)
+    # Keep every configured Core name, fill only the On Deck discovery lane, then append Team Ideas.
+    seeds, requested = select_candidates(seeds, core_tickers, on_deck_limit)
+    selected_tickers = {seed["ticker"] for seed in seeds}
     feed = {
         "version": "scan-v1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -975,9 +1028,16 @@ def main() -> int:
             "label": "Generated from scanner",
             "summary": "Candidate pool was produced from price/volume filters; final regime comes from generate_signals.py --live-regime.",
             "risk_level": "Unknown",
-            "default_view": "best day trades",
+            "default_view": "core desk",
         },
         "candidates": seeds,
+        "desk_roster": {
+            "version": roster["version"],
+            "core": core_tickers,
+            "on_deck_limit": on_deck_limit,
+            "analyzed_core": [ticker for ticker in core_tickers if ticker in selected_tickers],
+            "missing_core": [ticker for ticker in core_tickers if ticker not in selected_tickers],
+        },
         "smart_context": {s["ticker"]: build_smart_context(s["ticker"]) for s in seeds},
         "team_ideas": {
             "requested": list(team_ideas),

@@ -6,7 +6,7 @@ WEB_DIR="${SIGNAL_DESK_WEB_DIR:-/var/www/signal.sandalsrocks.com}"
 SIGNAL_13F_CACHE="${SIGNAL_13F_CACHE:-/var/cache/signal-desk/sec-13f}"
 export SIGNAL_13F_CACHE
 UI_HTML="$WEB_DIR/index.html"
-LIMIT="${1:-18}"
+LIMIT="${1:-20}"
 RUN_DIR="$ROOT/runs"
 RESULT_DIR="$ROOT/results"
 TARGET_MODEL_VERSION="observed_resistance_v2"

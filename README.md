@@ -28,7 +28,8 @@ The home board contains ranked day-trade, swing, Team Ideas, and trap-warning li
 
 ## Current status
 
-- UI baseline: `1.48-mobile-priority`
+- UI baseline: `1.49-persistent-core-desk`
+- Coverage model: 15 persistent Core stocks, five rotating On Deck discoveries, and independently protected Team Ideas.
 - Mobile is decision-first: compact regime context, three initial candidates, direct trigger/R/R/blocker rows, and deliberate disclosures for price/volume/levels, market depth, the level map, trade rules, and management.
 - Desktop preserves the full ranked list and fully expanded ticker workspace.
 - The ticker workspace has one authoritative command header for action, trigger condition, invalidation, Now, Stop, T1, reward/risk, and trigger distance; ranking evidence is collapsed by default.
@@ -110,6 +111,7 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 │   └── test_web_link_safety.py
 ├── universe_scan.py                # candidate scan and raw market context
 ├── generate_signals.py             # scoring, decisions, quality gates, final feed
+├── desk_roster.json                # durable Core membership and On Deck capacity
 ├── update_13f_context.py           # SEC institutional context
 ├── update_smart_money_context.py   # insider and public-disclosure context
 ├── update_signal_outcomes.py       # snapshot outcome evaluation
@@ -168,13 +170,13 @@ Open `http://127.0.0.1:8771/`.
 ### 2. Generate a fresh local feed
 
 ```bash
-./run_signal_desk_refresh.sh --limit 18
+./run_signal_desk_refresh.sh
 ```
 
 The default is intentionally **local-only**. It:
 
 1. compiles the pipeline modules
-2. scans and ranks the current universe, including active Team Ideas
+2. analyzes all configured Core stocks, ranks five On Deck discoveries, and includes active Team Ideas
 3. updates cached SEC 13F context
 4. updates insider/public-disclosure context
 5. generates and validates `signals.json`
@@ -182,6 +184,12 @@ The default is intentionally **local-only**. It:
 7. embeds the current feed and pattern statistics into `web/index.html`
 
 The command makes real network requests and may take several minutes. Do not add `--deploy` unless a production release was explicitly approved.
+
+`--limit N` overrides the total Core + On Deck target for a diagnostic run. It must be at least the configured Core count. With the default 15-stock roster, `--limit 18` means 15 Core + three On Deck; it no longer means 18 rotating discoveries.
+
+### Persistent desk membership
+
+`desk_roster.json` is configuration, not generated output. Refreshes never rewrite it. Core stocks remain covered when their recommendation changes to Wait or Avoid; only their rank and current setup classification change. On Deck is the rotating discovery lane. Team Ideas are appended without consuming either lane's capacity.
 
 ### 3. Use an isolated Team Ideas store locally
 
@@ -263,7 +271,7 @@ Important variables:
 | `SIGNAL_DESK_TEAM_IDEAS` | Private Team Ideas state path |
 | `SIGNAL_DESK_TEAM_IDEAS_LOCK` | Shared gateway/runner transaction lock path |
 | `SIGNAL_DESK_REFRESH_SCRIPT` | VPS refresh pipeline path |
-| `SIGNAL_DESK_REFRESH_LIMIT` | Candidate limit before protected Team Ideas are added |
+| `SIGNAL_DESK_REFRESH_LIMIT` | Total Core + On Deck target before protected Team Ideas are added; defaults to 20 |
 
 The gateway binds to localhost by default and is intended to sit behind TLS termination. Authentication is enforced before static content and API access, and failed logins receive capped progressive backoff. Session cookies are `HttpOnly`, `Secure`, and `SameSite=Lax`.
 

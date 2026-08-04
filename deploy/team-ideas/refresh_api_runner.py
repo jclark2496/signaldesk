@@ -19,7 +19,7 @@ SCRIPT = Path(os.environ.get("SIGNAL_DESK_REFRESH_SCRIPT", "/opt/signal-desk-dat
 WEB_DIR = Path(os.environ.get("SIGNAL_DESK_WEB_DIR", "/var/www/signal.sandalsrocks.com"))
 TEAM_IDEAS_PATH = Path(os.environ.get("SIGNAL_DESK_TEAM_IDEAS", "/opt/signal-desk-data/team_ideas.json"))
 TEAM_IDEAS_LOCK_PATH = Path(os.environ.get("SIGNAL_DESK_TEAM_IDEAS_LOCK", str(TEAM_IDEAS_PATH.with_suffix(".lock"))))
-LIMIT = os.environ.get("SIGNAL_DESK_REFRESH_LIMIT", "18")
+LIMIT = os.environ.get("SIGNAL_DESK_REFRESH_LIMIT", "20")
 TIMEOUT = int(os.environ.get("SIGNAL_DESK_REFRESH_TIMEOUT", "600"))
 MAX_ATTEMPTS = int(os.environ.get("SIGNAL_DESK_TEAM_IDEA_MAX_ATTEMPTS", "3"))
 

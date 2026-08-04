@@ -30,6 +30,7 @@ def main() -> int:
         "html_tape_ui": "dataTapeHtml" in html,
         "html_pattern_ui": "historyHtml" in html and "Nothing has closed yet" in html,
         "html_shared_team_ideas": all(marker in html for marker in ["TEAM_IDEA_API", "loadTeamIdeas", "submitTeamIdea", "scheduleTeamIdeaPoll"]),
+        "html_persistent_roster": all(marker in html for marker in ['data-list="core"', 'data-list="on_deck"', "deskLaneBadge", "Core coverage incomplete"]),
         "version": feed.get("version"),
         "source_has_chart_series": "intraday-chart-series-v1" in str(feed.get("source", "")),
         "has_desk_note": bool(feed.get("desk_note")),
@@ -41,6 +42,9 @@ def main() -> int:
         "intraday_records": sum(1 for row in data.values() if row.get("intraday")),
         "chart_series_records": sum(1 for row in data.values() if row.get("intraday", {}).get("series")),
         "team_idea_records": sum(1 for row in data.values() if row.get("teamIdea")),
+        "core_records": sum(1 for row in data.values() if row.get("desk_lane") == "core"),
+        "on_deck_records": sum(1 for row in data.values() if row.get("desk_lane") == "on_deck"),
+        "desk_roster": feed.get("desk_roster"),
         "pattern_stats": {
             "exists": bool(stats),
             "sample": stats.get("overall", {}).get("sample_size"),
@@ -51,10 +55,20 @@ def main() -> int:
     print(json.dumps(summary, indent=2))
     required_true = [
         "html_workspace_ui", "html_tabbed_ui", "html_decision_ui", "html_chart_ui",
-        "html_smart_ui", "html_tape_ui", "html_pattern_ui", "html_shared_team_ideas",
+        "html_smart_ui", "html_tape_ui", "html_pattern_ui", "html_shared_team_ideas", "html_persistent_roster",
         "source_has_chart_series", "has_desk_note",
     ]
-    return 0 if summary["html_ui_version"] and all(summary[key] for key in required_true) and data else 1
+    roster = feed.get("desk_roster") or {}
+    core = roster.get("core") or []
+    analyzed_core = roster.get("analyzed_core") or []
+    missing_core = roster.get("missing_core") or []
+    roster_valid = (
+        roster.get("version") == 1
+        and bool(core)
+        and summary["core_records"] == len(analyzed_core) == len(core) - len(missing_core)
+        and summary["on_deck_records"] <= int(roster.get("on_deck_limit") or 0)
+    )
+    return 0 if summary["html_ui_version"] and all(summary[key] for key in required_true) and data and roster_valid else 1
 
 
 if __name__ == "__main__":

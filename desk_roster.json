@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "core": [
+    "NVDA",
+    "AMD",
+    "AVGO",
+    "AAPL",
+    "MSFT",
+    "META",
+    "GOOGL",
+    "AMZN",
+    "TSLA",
+    "PLTR",
+    "COIN",
+    "BA",
+    "UBER",
+    "JPM",
+    "XOM"
+  ],
+  "on_deck_limit": 5
+}

@@ -20,7 +20,7 @@ SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
 SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
 DEPLOY=0
-LIMIT=18
+LIMIT=20
 VPS_HOST="deploy-user@your-server"
 VPS_DIR="/var/www/signal.sandalsrocks.com"
 
@@ -40,7 +40,7 @@ Default behavior is safe/local-only:
 
 Options:
   --deploy   Copy index.html + signals.json to the Signal Desk VPS after validation passes
-  --limit N  Number of scanner candidates to keep before final ranking (default: 18)
+  --limit N  Total Core + On Deck candidates to keep (default: 20)
 USAGE
 }
 
