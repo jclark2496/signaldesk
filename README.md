@@ -28,7 +28,8 @@ The home board contains ranked day-trade, swing, Team Ideas, and trap-warning li
 
 ## Current status
 
-- UI baseline: `1.45-integrity-hardening`
+- UI baseline: `1.46-data-health`
+- Data-health states explicitly distinguish current, stale, saved-fallback, partial pattern-history, and failed-refresh conditions.
 - Production: `https://signal.sandalsrocks.com/` behind an authenticated gateway
 - Runtime: Python standard library plus shell tooling; no application package install is required
 - Browser QA: Playwright is used only for development verification
