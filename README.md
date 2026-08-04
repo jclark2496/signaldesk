@@ -28,7 +28,9 @@ The home board contains ranked day-trade, swing, Team Ideas, and trap-warning li
 
 ## Current status
 
-- UI baseline: `1.47-command-header`
+- UI baseline: `1.48-mobile-priority`
+- Mobile is decision-first: compact regime context, three initial candidates, direct trigger/R/R/blocker rows, and deliberate disclosures for price/volume/levels, market depth, the level map, trade rules, and management.
+- Desktop preserves the full ranked list and fully expanded ticker workspace.
 - The ticker workspace has one authoritative command header for action, trigger condition, invalidation, Now, Stop, T1, reward/risk, and trigger distance; ranking evidence is collapsed by default.
 - Data-health states explicitly distinguish current, stale, saved-fallback, partial pattern-history, and failed-refresh conditions.
 - Production: `https://signal.sandalsrocks.com/` behind an authenticated gateway

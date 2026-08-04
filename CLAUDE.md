@@ -6,7 +6,7 @@ SignalDesk is the owner's private ranked trading desk. It scans a market univers
 
 Repository root: `~/Documents/signal-desk-data`
 
-- `web/index.html` — canonical self-contained UI source (current baseline: `1.47-command-header`)
+- `web/index.html` — canonical self-contained UI source (current baseline: `1.48-mobile-priority`)
 - `web/signals.json` — generated external feed; ignored by Git
 - `web/pattern_stats.json` — generated outcome aggregates; ignored by Git
 - `universe_scan.py` — candidate scan, chart/news/event inputs, and Team Ideas attachment
