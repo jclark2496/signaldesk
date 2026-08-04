@@ -1,0 +1,72 @@
+# macOS and editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets and machine-local configuration
+.env
+.env.*
+!.env.example
+portal.env
+portal.env.*
+!portal.env.example
+.claude/settings.local.json
+
+# Private application state
+team_ideas.json
+refresh_status.json
+refresh.lock
+refresh_logs/
+
+# Generated market-data products and caches
+candidate_universe.json
+institutional_13f_context.json
+market_regime_snapshot.json
+price_volume_snapshot.json
+scanner_snapshot.json
+signals.json
+smart_money_context.json
+universe_scan_snapshot.json
+pattern_stats.json
+web/signals.json
+web/pattern_stats.json
+runs/
+results/
+
+# Local historical and design artifacts
+backups/
+mockups/
+review/
+reviews/
+specs/
+assets/
+SignalDesk_Redesign_*.html
+*_HANDOFF_*.md
+HANDOFF_*.md
+
+# One-off migration, patch, capture, and retired prototype scripts
+build_compact_signal_desk_v2.py
+build_signal_mockups.py
+capture_*.py
+check_mockups_playwright.py
+fix_gateway_*.py
+patch_gateway_*.py
+/refresh_api_runner.py
+run_external_design_reviews.py
+screenshot_mockups.py
+validate_signaldesk_redesign.py
+verify_compact*.py
+verify_full_workspace_mockups.py
+verify_six_tab_fullview.py

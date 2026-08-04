@@ -1,0 +1,1013 @@
+{
+  "version": "1.0.0",
+  "market_regime": {
+    "label": "Bullish but selective",
+    "summary": "Trade quality setups, but do not chase extended names.",
+    "risk_level": "Moderate",
+    "default_view": "best day trades"
+  },
+  "candidates": [
+    {
+      "ticker": "NVDA",
+      "company": "NVIDIA",
+      "price": "456.72",
+      "day": "+2.4%",
+      "rel": "2.8x",
+      "setup": "ORB + VWAP hold",
+      "candidate_type": "day",
+      "lists": [
+        "day",
+        "swing"
+      ],
+      "ranks": {
+        "day": 1,
+        "swing": 4
+      },
+      "recLine_seed": "Buy above 458.20",
+      "recClass_seed": "buy",
+      "recText_seed": "Best effort: buy only if it breaks and holds above trigger with volume. No buy if it loses VWAP.",
+      "catalyst": "AI server demand + analyst raise",
+      "why_seed": "Highest-quality momentum tape: relative volume, semi-sector confirmation, and clean trigger/stop structure.",
+      "main_trap": "Do not chase a vertical open. Skip if first-hour candle closes below VWAP.",
+      "chart": {
+        "primary": "Opening range breakout + VWAP hold",
+        "signal": "Bullish continuation if 458.20 holds",
+        "entry": "458.20 confirmed hold",
+        "stop": "448.50 / VWAP failure",
+        "rr": "1.7R to T1",
+        "timeframe": "Day trade, possible swing runner"
+      },
+      "trend": [
+        [
+          "D-2",
+          "+1.8%",
+          "1.4x"
+        ],
+        [
+          "D-1",
+          "-0.6%",
+          ".9x"
+        ],
+        [
+          "Today",
+          "+2.4%",
+          "2.8x"
+        ]
+      ],
+      "pattern": {
+        "read": "Momentum continuation with shallow pullback. Similar AI-infra headlines followed through 4 of last 6 times when QQQ was green.",
+        "sample": "6 events",
+        "follow": "67% positive 3D",
+        "best": "10:00-10:45 pullback",
+        "caution": "If first hour closes below VWAP, wait."
+      },
+      "plan": {
+        "Buy trigger": "458.20 confirmed hold",
+        "Do not buy": "Under VWAP or extended >2 ATR",
+        "Stop": "448.50 / VWAP failure",
+        "Target 1": "475.00",
+        "Target 2": "490.00",
+        "Sell/trim": "Trim 1/3 at T1; trail rest below 8 EMA",
+        "Invalidation": "Loses 445 or QQQ rolls over"
+      },
+      "friends": [
+        [
+          "MC",
+          "Great relative strength. I want first pullback, not open chase."
+        ],
+        [
+          "SR",
+          "Wait for VWAP hold after the initial push."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 18,
+        "volume": 14,
+        "catalyst": 13,
+        "technical": 18,
+        "risk_reward": 13,
+        "timing": 9,
+        "market_fit": 7,
+        "smart_context": 5,
+        "trap_risk": 12
+      }
+    },
+    {
+      "ticker": "AMD",
+      "company": "Advanced Micro Devices",
+      "price": "142.86",
+      "day": "+1.9%",
+      "rel": "2.1x",
+      "setup": "VWAP reclaim",
+      "candidate_type": "day",
+      "lists": [
+        "day",
+        "swing"
+      ],
+      "ranks": {
+        "day": 2,
+        "swing": 5
+      },
+      "recLine_seed": "Buy above 143.10",
+      "recClass_seed": "buy",
+      "recText_seed": "Best effort: buy reclaim over 143.10, ideally on retest. This is cleaner R/R than chasing NVDA.",
+      "catalyst": "Semis bid with AI sympathy",
+      "why_seed": "Cleaner risk/reward than NVDA if semis keep broadening; reclaim setup has a defined stop.",
+      "main_trap": "Do not buy a straight spike into 146 without retest.",
+      "chart": {
+        "primary": "VWAP reclaim + higher low",
+        "signal": "Bullish if 143.10 holds for 5 minutes",
+        "entry": "143.10 on retest",
+        "stop": "138.80",
+        "rr": "1.5R to T1",
+        "timeframe": "Day trade / 2-5 day swing"
+      },
+      "trend": [
+        [
+          "D-2",
+          "-1.2%",
+          ".8x"
+        ],
+        [
+          "D-1",
+          "+0.5%",
+          "1.1x"
+        ],
+        [
+          "Today",
+          "+1.9%",
+          "2.1x"
+        ]
+      ],
+      "pattern": {
+        "read": "Reclaim setups after two soft days have had better entries on first retest, not breakout candle.",
+        "sample": "11 reclaims",
+        "follow": "55% positive 3D",
+        "best": "Retest of 143 zone",
+        "caution": "Fails if semis narrow to only NVDA."
+      },
+      "plan": {
+        "Buy trigger": "143.10 with 5-min hold",
+        "Do not buy": "If it spikes straight to 146+",
+        "Stop": "138.80",
+        "Target 1": "149.50",
+        "Target 2": "155.00",
+        "Sell/trim": "Trim at 149.50; stop rest at entry",
+        "Invalidation": "Close below 20 EMA"
+      },
+      "friends": [
+        [
+          "JD",
+          "This is the cleaner setup if NVDA is too stretched."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 14,
+        "volume": 12,
+        "catalyst": 9,
+        "technical": 15,
+        "risk_reward": 14,
+        "timing": 8,
+        "market_fit": 6,
+        "smart_context": 3,
+        "trap_risk": 12
+      }
+    },
+    {
+      "ticker": "PLTR",
+      "company": "Palantir",
+      "price": "25.14",
+      "day": "+5.8%",
+      "rel": "4.4x",
+      "setup": "Extended momentum",
+      "candidate_type": "day",
+      "lists": [
+        "day"
+      ],
+      "ranks": {
+        "day": 3
+      },
+      "recLine_seed": "Hold, trim near 25.80",
+      "recClass_seed": "trim",
+      "recText_seed": "Best effort: if already in, hold above 24.40 and trim into 25.80. New buys only on pullback.",
+      "catalyst": "Government AI contract chatter",
+      "why_seed": "Very active and tradable, but already extended. Better for managing an entry than fresh chasing.",
+      "main_trap": "No fresh high chase after a vertical open.",
+      "chart": {
+        "primary": "Momentum extension after news",
+        "signal": "Hold/manage, not fresh entry",
+        "entry": "Only pullback 24.40-24.70",
+        "stop": "23.70",
+        "rr": "Poor for new buys",
+        "timeframe": "Day trade management"
+      },
+      "trend": [
+        [
+          "D-2",
+          "+2.2%",
+          "1.8x"
+        ],
+        [
+          "D-1",
+          "+1.0%",
+          "1.2x"
+        ],
+        [
+          "Today",
+          "+5.8%",
+          "4.4x"
+        ]
+      ],
+      "pattern": {
+        "read": "Three-day acceleration is strong but extended. Contract headlines often pop then retest VWAP before follow-through.",
+        "sample": "9 contract headlines",
+        "follow": "44% positive 3D",
+        "best": "Buy pullback, not first spike",
+        "caution": "High fade risk after +5% open."
+      },
+      "plan": {
+        "Buy trigger": "Only pullback to 24.40-24.70",
+        "Do not buy": "Fresh high after vertical open",
+        "Stop": "23.70",
+        "Target 1": "25.80",
+        "Target 2": "27.20",
+        "Sell/trim": "Trim 1/2 at 25.80 if volume stalls",
+        "Invalidation": "Fails VWAP after news spike"
+      },
+      "friends": [
+        [
+          "AL",
+          "Already moved. I like partials faster here."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 17,
+        "volume": 15,
+        "catalyst": 14,
+        "technical": 16,
+        "risk_reward": 9,
+        "timing": 5,
+        "market_fit": 7,
+        "smart_context": 2,
+        "trap_risk": 22
+      }
+    },
+    {
+      "ticker": "COIN",
+      "company": "Coinbase",
+      "price": "219.30",
+      "day": "+3.1%",
+      "rel": "2.6x",
+      "setup": "Gap reclaim pending",
+      "candidate_type": "day",
+      "lists": [
+        "day"
+      ],
+      "ranks": {
+        "day": 4
+      },
+      "recLine_seed": "Wait for 222.40 reclaim",
+      "recClass_seed": "wait",
+      "recText_seed": "Best effort: wait for premarket high reclaim. No buy if BTC fades or COIN loses VWAP.",
+      "catalyst": "Bitcoin strength + crypto beta",
+      "why_seed": "Tradable beta if BTC and QQQ confirm, but the setup is conditional.",
+      "main_trap": "Skip under VWAP or if BTC rolls over.",
+      "chart": {
+        "primary": "Gap-and-go candidate",
+        "signal": "Needs premarket-high reclaim",
+        "entry": "222.40",
+        "stop": "214.80",
+        "rr": "1.4R to T1",
+        "timeframe": "Day trade only"
+      },
+      "trend": [
+        [
+          "D-2",
+          "-0.8%",
+          "1.0x"
+        ],
+        [
+          "D-1",
+          "+2.1%",
+          "1.5x"
+        ],
+        [
+          "Today",
+          "+3.1%",
+          "2.6x"
+        ]
+      ],
+      "pattern": {
+        "read": "Crypto-beta gap-ups work best when BTC and QQQ both stay green. Otherwise first spike often fades.",
+        "sample": "14 crypto beta gaps",
+        "follow": "50% positive 3D",
+        "best": "Premarket high reclaim",
+        "caution": "Size smaller; volatility high."
+      },
+      "plan": {
+        "Buy trigger": "222.40 premarket high reclaim",
+        "Do not buy": "Under VWAP or BTC reversal",
+        "Stop": "214.80",
+        "Target 1": "230.00",
+        "Target 2": "238.00",
+        "Sell/trim": "Trim quickly at T1",
+        "Invalidation": "BTC reversal or loses VWAP"
+      },
+      "friends": [
+        [
+          "MC",
+          "Good beta, but size smaller. Volatile."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 13,
+        "volume": 12,
+        "catalyst": 12,
+        "technical": 12,
+        "risk_reward": 10,
+        "timing": 6,
+        "market_fit": 7,
+        "smart_context": 1,
+        "trap_risk": 18
+      }
+    },
+    {
+      "ticker": "SOFI",
+      "company": "SoFi",
+      "price": "8.92",
+      "day": "+4.3%",
+      "rel": "5.1x",
+      "setup": "Regulatory gap",
+      "candidate_type": "day",
+      "lists": [
+        "day",
+        "swing"
+      ],
+      "ranks": {
+        "day": 5,
+        "swing": 8
+      },
+      "recLine_seed": "Hold; stop to breakeven",
+      "recClass_seed": "trim",
+      "recText_seed": "Best effort: if in from 8.72, hold with stop near breakeven. New buy only on clean retest.",
+      "catalyst": "Regulatory approval",
+      "why_seed": "High relative volume and a real catalyst; manage existing entry, avoid chase.",
+      "main_trap": "Do not add above 9.25 without consolidation.",
+      "chart": {
+        "primary": "Gap-and-hold with retest zone",
+        "signal": "Manage if already triggered",
+        "entry": "Retest 8.72-8.80",
+        "stop": "8.38 / breakeven if in",
+        "rr": "Good only from retest",
+        "timeframe": "Day trade / small swing"
+      },
+      "trend": [
+        [
+          "D-2",
+          "+0.7%",
+          "1.1x"
+        ],
+        [
+          "D-1",
+          "+1.5%",
+          "1.8x"
+        ],
+        [
+          "Today",
+          "+4.3%",
+          "5.1x"
+        ]
+      ],
+      "pattern": {
+        "read": "Regulatory gap with volume. Prior small-cap finance gaps often give one clean retest before continuation.",
+        "sample": "10 regulatory/finance gaps",
+        "follow": "60% positive 3D",
+        "best": "Retest 8.72-8.80",
+        "caution": "Do not add after 9.25 without consolidation."
+      },
+      "plan": {
+        "Buy trigger": "Retest 8.72-8.80 only",
+        "Do not buy": "Above 9.25 without base",
+        "Stop": "8.38 / breakeven if in",
+        "Target 1": "9.25",
+        "Target 2": "9.80",
+        "Sell/trim": "Trim at 9.25; stop rest at entry",
+        "Invalidation": "Gap fill below 8.50"
+      },
+      "friends": [
+        [
+          "MC",
+          "Move stop to breakeven after first target."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 13,
+        "volume": 15,
+        "catalyst": 12,
+        "technical": 13,
+        "risk_reward": 11,
+        "timing": 7,
+        "market_fit": 5,
+        "smart_context": 2,
+        "trap_risk": 22
+      }
+    },
+    {
+      "ticker": "AVGO",
+      "company": "Broadcom",
+      "price": "1423.89",
+      "day": "+1.5%",
+      "rel": "1.8x",
+      "setup": "20 EMA reclaim",
+      "candidate_type": "swing",
+      "lists": [
+        "swing"
+      ],
+      "ranks": {
+        "swing": 1
+      },
+      "recLine_seed": "Buy above 1428",
+      "recClass_seed": "buy",
+      "recText_seed": "Best effort: buy confirmed reclaim above 1428; good swing candidate if semis broaden.",
+      "catalyst": "Product launch + AI infrastructure bid",
+      "why_seed": "Best swing candidate: less extended than NVDA, clear stop, strong sector backdrop.",
+      "main_trap": "Do not buy if volume dries up above trigger.",
+      "chart": {
+        "primary": "Daily reclaim from support",
+        "signal": "Swing bullish on close-strength confirmation",
+        "entry": "1428 with close strength",
+        "stop": "1394.00",
+        "rr": "1.2R to T1 / 2.2R to T2",
+        "timeframe": "3-10 day swing"
+      },
+      "trend": [
+        [
+          "D-2",
+          "-0.4%",
+          ".7x"
+        ],
+        [
+          "D-1",
+          "+0.8%",
+          "1.1x"
+        ],
+        [
+          "Today",
+          "+1.5%",
+          "1.8x"
+        ]
+      ],
+      "pattern": {
+        "read": "Quiet reclaim after muted tape. Historically better as swing than day-trade chase.",
+        "sample": "8 product/AI events",
+        "follow": "63% positive 3D",
+        "best": "Close-strength entry",
+        "caution": "Needs volume above 1428."
+      },
+      "plan": {
+        "Buy trigger": "1428 with close strength",
+        "Do not buy": "If volume dries up above trigger",
+        "Stop": "1394.00",
+        "Target 1": "1465.00",
+        "Target 2": "1510.00",
+        "Sell/trim": "Trim at T1; swing rest",
+        "Invalidation": "Back below 1400"
+      },
+      "friends": [
+        [
+          "JD",
+          "This is more my style for swing."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 16,
+        "volume": 10,
+        "catalyst": 11,
+        "technical": 16,
+        "risk_reward": 15,
+        "timing": 8,
+        "market_fit": 6,
+        "smart_context": 4,
+        "trap_risk": 12
+      }
+    },
+    {
+      "ticker": "ARM",
+      "company": "Arm Holdings",
+      "price": "137.21",
+      "day": "+2.0%",
+      "rel": "1.7x",
+      "setup": "Semi breadth reclaim",
+      "candidate_type": "swing",
+      "lists": [
+        "swing"
+      ],
+      "ranks": {
+        "swing": 2
+      },
+      "recLine_seed": "Wait above 138.50",
+      "recClass_seed": "wait",
+      "recText_seed": "Best effort: good watch, not urgent. Buy only if semis broaden and volume confirms.",
+      "catalyst": "Semiconductor strength",
+      "why_seed": "Good swing watch if AI/semi breadth expands beyond mega-cap leaders.",
+      "main_trap": "Avoid if NVDA strength is isolated.",
+      "chart": {
+        "primary": "Daily reclaim attempt",
+        "signal": "Needs breadth/volume confirmation",
+        "entry": "Above 138.50",
+        "stop": "133.20",
+        "rr": "1.3R to T1",
+        "timeframe": "Swing watch"
+      },
+      "trend": [
+        [
+          "D-2",
+          "-0.9%",
+          ".8x"
+        ],
+        [
+          "D-1",
+          "+0.4%",
+          "1.0x"
+        ],
+        [
+          "Today",
+          "+2.0%",
+          "1.7x"
+        ]
+      ],
+      "pattern": {
+        "read": "Reclaim attempt but lower volume than leaders. Works best when SOXX breadth expands.",
+        "sample": "9 semi-breadth reclaims",
+        "follow": "56% positive 3D",
+        "best": "Wait above 138.50",
+        "caution": "Avoid if NVDA strength is isolated."
+      },
+      "plan": {
+        "Buy trigger": "Above 138.50",
+        "Do not buy": "If semis narrow/fade",
+        "Stop": "133.20",
+        "Target 1": "145.00",
+        "Target 2": "151.00",
+        "Sell/trim": "Trim at T1 if volume fades",
+        "Invalidation": "Semis fade broadly"
+      },
+      "friends": [
+        [
+          "SR",
+          "Good watch, not urgent."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 14,
+        "volume": 9,
+        "catalyst": 9,
+        "technical": 14,
+        "risk_reward": 13,
+        "timing": 6,
+        "market_fit": 7,
+        "smart_context": 3,
+        "trap_risk": 18
+      }
+    },
+    {
+      "ticker": "META",
+      "company": "Meta Platforms",
+      "price": "512.64",
+      "day": "+0.8%",
+      "rel": "1.2x",
+      "setup": "Quiet base reclaim",
+      "candidate_type": "swing",
+      "lists": [
+        "swing"
+      ],
+      "ranks": {
+        "swing": 3
+      },
+      "recLine_seed": "Wait above 516",
+      "recClass_seed": "wait",
+      "recText_seed": "Best effort: lower-volatility swing candidate. Needs stronger volume before buying.",
+      "catalyst": "Ad checks steady",
+      "why_seed": "Lower-volatility swing watch; cleaner than high-chop names but needs volume.",
+      "main_trap": "Opportunity cost if volume remains below average.",
+      "chart": {
+        "primary": "Base reclaim attempt",
+        "signal": "Swing only after close above 516",
+        "entry": "516 close/hold",
+        "stop": "502.00",
+        "rr": "1.2R to T1",
+        "timeframe": "Swing watch"
+      },
+      "trend": [
+        [
+          "D-2",
+          "+0.2%",
+          ".8x"
+        ],
+        [
+          "D-1",
+          "-0.3%",
+          ".9x"
+        ],
+        [
+          "Today",
+          "+0.8%",
+          "1.2x"
+        ]
+      ],
+      "pattern": {
+        "read": "Steady but not urgent. These low-volume reclaims often need close confirmation.",
+        "sample": "15 ad-check/steady tape events",
+        "follow": "53% positive 3D",
+        "best": "Close above 516",
+        "caution": "Opportunity cost vs stronger setups."
+      },
+      "plan": {
+        "Buy trigger": "Close/hold above 516",
+        "Do not buy": "If volume remains below average",
+        "Stop": "502.00",
+        "Target 1": "530.00",
+        "Target 2": "548.00",
+        "Sell/trim": "Trim at 530; trail below 50 DMA",
+        "Invalidation": "Close below 50 DMA"
+      },
+      "friends": [
+        [
+          "JD",
+          "Boring but probably cleaner than meme names."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 13,
+        "volume": 7,
+        "catalyst": 7,
+        "technical": 14,
+        "risk_reward": 14,
+        "timing": 5,
+        "market_fit": 8,
+        "smart_context": 2,
+        "trap_risk": 18
+      }
+    },
+    {
+      "ticker": "TSLA",
+      "company": "Tesla",
+      "price": "281.47",
+      "day": "-2.1%",
+      "rel": "2.9x",
+      "setup": "Headline chop",
+      "candidate_type": "trap",
+      "lists": [
+        "avoid"
+      ],
+      "ranks": {
+        "avoid": 1
+      },
+      "recLine_seed": "No trade until base forms",
+      "recClass_seed": "no",
+      "recText_seed": "Best effort: do not buy here. Headline volatility is high and the trend is sloppy.",
+      "catalyst": "Robotaxi headline volatility",
+      "why_seed": "Tempting volume, but failed spike + weak trend + headline chop creates bad R/R.",
+      "main_trap": "Avoid revenge buys on the first bounce under 286.",
+      "chart": {
+        "primary": "Failed headline spike",
+        "signal": "Avoid / possible fade watch only",
+        "entry": "None today",
+        "stop": "N/A",
+        "rr": "Unclear / unfavorable",
+        "timeframe": "No trade"
+      },
+      "trend": [
+        [
+          "D-2",
+          "+4.4%",
+          "3.3x"
+        ],
+        [
+          "D-1",
+          "-1.8%",
+          "2.1x"
+        ],
+        [
+          "Today",
+          "-2.1%",
+          "2.9x"
+        ]
+      ],
+      "pattern": {
+        "read": "Headline pops have been fading. Weak 3-day trend says wait for a base or clean reclaim.",
+        "sample": "12 headline spikes",
+        "follow": "33% positive 3D",
+        "best": "No trade / reassess later",
+        "caution": "Avoid revenge buys on bounce."
+      },
+      "plan": {
+        "Buy trigger": "None today",
+        "Do not buy": "Any bounce under 286",
+        "Stop": "N/A",
+        "Target 1": "N/A",
+        "Target 2": "N/A",
+        "Sell/trim": "If holding, reduce under 278",
+        "Invalidation": "Chasing first bounce"
+      },
+      "friends": [
+        [
+          "SR",
+          "Agree avoid. Too much headline chop."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 8,
+        "volume": 11,
+        "catalyst": 10,
+        "technical": 8,
+        "risk_reward": 7,
+        "timing": 3,
+        "market_fit": 6,
+        "smart_context": 2,
+        "trap_risk": 35
+      }
+    },
+    {
+      "ticker": "SMCI",
+      "company": "Super Micro Computer",
+      "price": "125.43",
+      "day": "-0.9%",
+      "rel": "2.3x",
+      "setup": "Earnings whipsaw",
+      "candidate_type": "trap",
+      "lists": [
+        "avoid"
+      ],
+      "ranks": {
+        "avoid": 2
+      },
+      "recLine_seed": "Wait above 128.20",
+      "recClass_seed": "wait",
+      "recText_seed": "Best effort: alert only. Needs trend reclaim before buying.",
+      "catalyst": "Earnings digestion",
+      "why_seed": "Looks tempting because it moves, but the tape is churny and post-earnings whipsaw risk is high.",
+      "main_trap": "Avoid below 126; do not buy until 128.20 reclaim.",
+      "chart": {
+        "primary": "High-volume churn",
+        "signal": "Wait for price repair",
+        "entry": "128.20 reclaim",
+        "stop": "121.90",
+        "rr": "Too uncertain before reclaim",
+        "timeframe": "Avoid until setup cleans up"
+      },
+      "trend": [
+        [
+          "D-2",
+          "+3.1%",
+          "2.4x"
+        ],
+        [
+          "D-1",
+          "-2.6%",
+          "2.0x"
+        ],
+        [
+          "Today",
+          "-0.9%",
+          "2.3x"
+        ]
+      ],
+      "pattern": {
+        "read": "High-volume churn after earnings. Trend discovery flags whipsaw risk.",
+        "sample": "7 earnings digestion periods",
+        "follow": "29% positive 3D",
+        "best": "Wait for 128.20 reclaim",
+        "caution": "Avoid if below 122."
+      },
+      "plan": {
+        "Buy trigger": "128.20 reclaim",
+        "Do not buy": "Below 126 with weak tape",
+        "Stop": "121.90",
+        "Target 1": "134.00",
+        "Target 2": "141.00",
+        "Sell/trim": "Trim quickly because whipsaw risk",
+        "Invalidation": "Loses 122"
+      },
+      "friends": [
+        [
+          "AL",
+          "Looks messy. Alert only."
+        ]
+      ],
+      "score_inputs": {
+        "trend": 9,
+        "volume": 12,
+        "catalyst": 8,
+        "technical": 10,
+        "risk_reward": 10,
+        "timing": 4,
+        "market_fit": 7,
+        "smart_context": 2,
+        "trap_risk": 18
+      }
+    }
+  ],
+  "smart_context": {
+    "NVDA": {
+      "insider": [
+        "No fresh Form 4 buy",
+        "Neutral: no recent exec selling spike"
+      ],
+      "congress": [
+        "2 recent AI/semi disclosure overlaps",
+        "Filed 18-31 days ago; context only"
+      ],
+      "whale": [
+        "Top funds still accumulating semis",
+        "13F freshness: delayed/quarterly"
+      ],
+      "options": [
+        "Bullish call sweep near 460",
+        "Useful if price confirms above trigger"
+      ],
+      "read": "Smart money context supports the watch, but the buy still depends on price holding 458.20 + VWAP. Weight: supportive, not standalone.",
+      "strength": "Supportive"
+    },
+    "AMD": {
+      "insider": [
+        "No material open-market buy",
+        "Neutral"
+      ],
+      "congress": [
+        "Several chip-sector disclosures",
+        "Lagged; supports watchlist only"
+      ],
+      "whale": [
+        "Large-cap semi ownership broadening",
+        "13F confirms sector interest"
+      ],
+      "options": [
+        "Calls active but less aggressive than NVDA",
+        "Good only with reclaim"
+      ],
+      "read": "Smart money is constructive but not strong enough to front-run. Use it to prefer AMD if the reclaim confirms.",
+      "strength": "Mild support"
+    },
+    "PLTR": {
+      "insider": [
+        "Mixed insider selling history",
+        "Not a clean insider-buy signal"
+      ],
+      "congress": [
+        "Gov/defense exposure makes disclosures relevant",
+        "Check lag before weighting"
+      ],
+      "whale": [
+        "Momentum funds active",
+        "Crowded-trade risk"
+      ],
+      "options": [
+        "High call activity after headline",
+        "Can mark local top if price stalls"
+      ],
+      "read": "Smart money/news interest is high, but crowding + extension argue for trim/hold instead of fresh buys.",
+      "strength": "Crowded"
+    },
+    "COIN": {
+      "insider": [
+        "No useful near-term signal",
+        "Ignore for day timing"
+      ],
+      "congress": [
+        "Crypto-related disclosures rare/noisy",
+        "Low weight"
+      ],
+      "whale": [
+        "Crypto beta funds follow BTC",
+        "Context depends on BTC tape"
+      ],
+      "options": [
+        "Options flow often more useful than 13F here",
+        "Watch call premium + BTC confirmation"
+      ],
+      "read": "For COIN, options flow and BTC confirmation matter more than insiders/congress. Smart money is low-confidence today.",
+      "strength": "Low confidence"
+    },
+    "SOFI": {
+      "insider": [
+        "Insider context secondary",
+        "Check for director buys later"
+      ],
+      "congress": [
+        "Low relevance",
+        "Ignore for timing"
+      ],
+      "whale": [
+        "Small-cap finance ownership can move fast",
+        "Context only"
+      ],
+      "options": [
+        "High call volume likely more relevant",
+        "Manage existing trade"
+      ],
+      "read": "Smart tape supports attention but not a chase. If already in, manage stop; new buys need retest.",
+      "strength": "Manage only"
+    },
+    "AVGO": {
+      "insider": [
+        "No fresh open-market buy",
+        "Neutral"
+      ],
+      "congress": [
+        "Semi/infra disclosure overlap possible",
+        "Delayed context only"
+      ],
+      "whale": [
+        "High-quality institutional ownership",
+        "Constructive swing backdrop"
+      ],
+      "options": [
+        "Moderate call interest",
+        "Needs volume above 1428"
+      ],
+      "read": "Smart money context is cleanest for a swing hold if price confirms. Not a scalp trigger by itself.",
+      "strength": "Supportive swing"
+    },
+    "ARM": {
+      "insider": [
+        "Limited signal value",
+        "Neutral"
+      ],
+      "congress": [
+        "Semi exposure context",
+        "Delayed"
+      ],
+      "whale": [
+        "Institutional interest in AI/semi names",
+        "Supportive if SOXX broadens"
+      ],
+      "options": [
+        "Moderate, not decisive",
+        "Needs volume"
+      ],
+      "read": "Smart money is mildly supportive, but lower volume makes this a wait-above-trigger setup.",
+      "strength": "Mild support"
+    },
+    "META": {
+      "insider": [
+        "No useful near-term signal",
+        "Neutral"
+      ],
+      "congress": [
+        "Low direct relevance",
+        "Ignore"
+      ],
+      "whale": [
+        "Mega-cap institutional support stable",
+        "Slow swing context"
+      ],
+      "options": [
+        "Options flow muted",
+        "Needs volume"
+      ],
+      "read": "Smart money context is stable but boring. Better for swing watch than day-trade urgency.",
+      "strength": "Stable/low urgency"
+    },
+    "TSLA": {
+      "insider": [
+        "Selling/comp-plan noise",
+        "Do not treat as clean signal"
+      ],
+      "congress": [
+        "Headline-heavy, low timing value",
+        "Context only"
+      ],
+      "whale": [
+        "Big-name holder chatter is noisy",
+        "No clean new accumulation signal"
+      ],
+      "options": [
+        "Put/call flow can swing fast",
+        "High chop risk"
+      ],
+      "read": "Smart money tape does not rescue this. Weak trend + headline chop keep it no-trade.",
+      "strength": "Negative/avoid"
+    },
+    "SMCI": {
+      "insider": [
+        "No clean support signal",
+        "Neutral/low"
+      ],
+      "congress": [
+        "Not meaningful today",
+        "Low weight"
+      ],
+      "whale": [
+        "Ownership volatile after earnings",
+        "Watch reductions"
+      ],
+      "options": [
+        "Flow is noisy after earnings",
+        "Avoid until reclaim"
+      ],
+      "read": "Smart money signal is too noisy. Wait for price repair before caring about who owns it.",
+      "strength": "Noisy"
+    }
+  }
+}
