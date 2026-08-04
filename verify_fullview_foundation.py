@@ -48,7 +48,7 @@ def resolve_ticker() -> tuple[str, str | None]:
 # handoff CLAUDE_HANDOFF_FULL_VIEW_POLISH.md lines 191-221, resolved per ticker
 REQUIRED_LABELS = [
     "Buy only if", "Reference / confirm", "Do not buy", "Invalidated if", "Manage",
-    "Why it ranks here", "Blockers",
+    "Positive evidence", "Blockers",
     "Target 2", "Sell / trim", "Risk / reward", "What to watch next",
     "Technicals", "Smart Money", "Data Tape", "History",
 ]   # Team Notes removed at the owner's request in 1.27

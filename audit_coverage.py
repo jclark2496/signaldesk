@@ -44,19 +44,18 @@ PROBE = """(tabs) => {
   const qa = s => root() ? [...root().querySelectorAll(s)] : [];
   const out = {};
 
-  // --- persistent rail (visible on every tab) ---
+  // --- persistent decision spine + trade map (visible on every tab) ---
+  out.command_header = rate([...document.querySelectorAll(
+    ".tickerHead .commandLead, .tickerHead .commandRule, .tickerHead .commandMetric b"
+  )]);
   out.rail_trade_map = document.querySelector(".vmap") ? { total: 1, filled: 1 } : { total: 1, filled: 0 };
-  out.rail_trade_plan = rate([...document.querySelectorAll(".planBlock section p")]);
 
   const panel = () => q(".tabPanel.active");
 
   const per = {
     decision: () => ({
-      score_breakdown: rate(qa(".cardGrid.metrics7 .metricCard b")),
-      decision_callout: rate([q(".callout h2"), q(".callout p")]),
-      trade_rules: rate(qa(".decisionRuleList .entryRule b, .decisionRuleList .confirmRule b,"
-                          + ".decisionRuleList .avoidRule b, .decisionRuleList .invalidRule b,"
-                          + ".decisionRuleList .manageRule b")),
+      ranking_evidence: rate(qa(".rankingSnapshot span")),
+      trade_rules: rate(qa(".decisionRuleList .confirmRule b, .decisionRuleList .avoidRule b")),
       blockers: rate(qa(".sdCard .reasonList li")).total
                   ? rate(qa(".sdCard .reasonList li"))
                   : { total: 1, filled: 0 },
@@ -196,12 +195,12 @@ VARIANCE_PROBE = """(tabs) => {
   const root = () => document.querySelector(".tabPanel.active");
   const grab = sel => root() ? [...root().querySelectorAll(sel)].map(e => e.innerText.trim()) : [];
   const out = {};
-  out["rail.plan"] = [...document.querySelectorAll(".planBlock section p")].map(e => e.innerText.trim());
+  out["command.action"] = [...document.querySelectorAll(".tickerHead .commandLead")].map(e => e.innerText.trim());
+  out["command.rules"] = [...document.querySelectorAll(".tickerHead .commandRule")].map(e => e.innerText.trim());
+  out["command.metrics"] = [...document.querySelectorAll(".tickerHead .commandMetric b")].map(e => e.innerText.trim());
   const per = {
     decision: () => ({
-      "decision.scores":        grab(".cardGrid.metrics7 .metricCard b"),
-      "decision.headline":      grab(".callout h2"),
-      "decision.sub":           grab(".callout p"),
+      "decision.ranking":       grab(".rankingSnapshot span"),
       "decision.rules":         grab(".decisionRuleList b"),
       "decision.blockers":      grab(".sdCard .reasonList li"),
     }),

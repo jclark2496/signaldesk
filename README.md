@@ -28,7 +28,8 @@ The home board contains ranked day-trade, swing, Team Ideas, and trap-warning li
 
 ## Current status
 
-- UI baseline: `1.46-data-health`
+- UI baseline: `1.47-command-header`
+- The ticker workspace has one authoritative command header for action, trigger condition, invalidation, Now, Stop, T1, reward/risk, and trigger distance; ranking evidence is collapsed by default.
 - Data-health states explicitly distinguish current, stale, saved-fallback, partial pattern-history, and failed-refresh conditions.
 - Production: `https://signal.sandalsrocks.com/` behind an authenticated gateway
 - Runtime: Python standard library plus shell tooling; no application package install is required
@@ -102,6 +103,8 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 │   ├── test_smart_money_resilience.py
 │   ├── test_team_ideas_pipeline.py
 │   ├── test_risk_reward_integrity.py
+│   ├── test_web_command_header.py
+│   ├── test_web_data_provenance.py
 │   └── test_web_link_safety.py
 ├── universe_scan.py                # candidate scan and raw market context
 ├── generate_signals.py             # scoring, decisions, quality gates, final feed
