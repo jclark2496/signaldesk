@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Update Signal Desk outcome ledger from saved signal snapshots.
 
-Reads results/signal_snapshots.jsonl and writes:
-  - results/signal_outcomes.jsonl        append-only changed/new outcomes
-  - results/signal_outcomes_latest.json  latest outcome per snapshot_id
+Reads the active target-model-versioned snapshot ledger and writes matching:
+  - append-only changed/new outcomes
+  - latest outcome per snapshot_id
 
 This is intentionally conservative. Daily bars cannot prove intraday order when
 entry/stop/target are all touched in the same candle, so those cases are marked
@@ -23,12 +23,15 @@ from datetime import datetime, timezone, timedelta, date
 from pathlib import Path
 from typing import Any
 
+from target_integrity import validate_observed_target
+
 ROOT = Path(__file__).resolve().parent
 RESULT_DIR = ROOT / "results"
-SNAPSHOT_LOG = RESULT_DIR / "signal_snapshots.jsonl"
-OUTCOME_LOG = RESULT_DIR / "signal_outcomes.jsonl"
-OUTCOME_LATEST = RESULT_DIR / "signal_outcomes_latest.json"
-OUTCOME_RUN_PREFIX = "signal_outcomes_"
+TARGET_MODEL_VERSION = "observed_resistance_v2"
+SNAPSHOT_LOG = RESULT_DIR / f"signal_snapshots_{TARGET_MODEL_VERSION}.jsonl"
+OUTCOME_LOG = RESULT_DIR / f"signal_outcomes_{TARGET_MODEL_VERSION}.jsonl"
+OUTCOME_LATEST = RESULT_DIR / f"signal_outcomes_{TARGET_MODEL_VERSION}_latest.json"
+OUTCOME_RUN_PREFIX = f"signal_outcomes_{TARGET_MODEL_VERSION}_"
 
 
 def parse_dt(value: str | None) -> datetime | None:
@@ -130,6 +133,7 @@ def outcome_from_bars(snapshot: dict[str, Any], bars: list[dict[str, Any]], now:
         "generated_at": snapshot.get("generated_at"),
         "evaluated_at": now.isoformat(),
         "feed_version": snapshot.get("feed_version"),
+        "target_model_version": snapshot.get("target_model_version"),
         "horizon_days": hdays,
         "lists": snapshot.get("lists", []),
         "rank": snapshot.get("rank", {}),
@@ -138,6 +142,10 @@ def outcome_from_bars(snapshot: dict[str, Any], bars: list[dict[str, Any]], now:
         "stop": stop,
         "target1": target1,
         "target2": target2,
+        "target1_source": snapshot.get("target1_source"),
+        "target2_source": snapshot.get("target2_source"),
+        "observed_resistance_levels": snapshot.get("observed_resistance_levels"),
+        "r_to_target1": snapshot.get("r_to_target1"),
         "intraday_status": snapshot.get("intraday_status"),
         "event_severity": snapshot.get("event_severity"),
         "event_label": snapshot.get("event_label"),
@@ -146,8 +154,9 @@ def outcome_from_bars(snapshot: dict[str, Any], bars: list[dict[str, Any]], now:
     }
     if not generated:
         return {**base, "outcome_label": "invalid_snapshot_time", "error": "generated_at/captured_at is invalid"}
-    if not all(x is not None for x in [entry, stop, target1]):
-        return {**base, "outcome_label": "invalid_levels", "error": "entry/stop/target1 could not be parsed"}
+    target_valid, target_reason, computed_r = validate_observed_target(snapshot)
+    if not target_valid:
+        return {**base, "outcome_label": "invalid_levels", "error": target_reason, "computed_r_to_target1": computed_r}
 
     signal_day = generated.date()
     # Do not score the live/current session as if complete.
@@ -254,8 +263,14 @@ def run(args: argparse.Namespace) -> int:
     now = parse_dt(args.now) if args.now else datetime.now(timezone.utc)
     if now is None:
         raise SystemExit("--now must be ISO datetime")
-    snapshots = load_jsonl(args.snapshots)
-    existing_rows = load_jsonl(args.outcomes)
+    snapshots = [
+        row for row in load_jsonl(args.snapshots)
+        if row.get("target_model_version") == TARGET_MODEL_VERSION and validate_observed_target(row)[0]
+    ]
+    existing_rows = [
+        row for row in load_jsonl(args.outcomes)
+        if row.get("target_model_version") == TARGET_MODEL_VERSION and validate_observed_target(row)[0]
+    ]
     latest_by_id: dict[str, dict[str, Any]] = {}
     for row in existing_rows:
         sid = row.get("snapshot_id")
@@ -306,6 +321,7 @@ def run(args: argparse.Namespace) -> int:
     latest = [latest_by_id[k] for k in sorted(latest_by_id)]
     run_payload = {
         "generated_at": now.isoformat(),
+        "target_model_version": TARGET_MODEL_VERSION,
         "snapshot_count": len(selected),
         "evaluated_count": len(evaluated),
         "changed_count": len(changed),
@@ -315,6 +331,7 @@ def run(args: argparse.Namespace) -> int:
     }
     latest_payload = {
         "generated_at": now.isoformat(),
+        "target_model_version": TARGET_MODEL_VERSION,
         "count": len(latest),
         "errors": errors,
         "summary": summarize(latest),
@@ -347,11 +364,15 @@ def self_test() -> int:
         "snapshot_id": "test:ABC",
         "ticker": "ABC",
         "generated_at": "2026-08-01T15:00:00+00:00",
+        "target_model_version": TARGET_MODEL_VERSION,
+        "target1_source": "observed_resistance",
+        "observed_resistance_levels": ["110"],
         "lists": ["swing"],
         "entry": "100",
         "stop": "95",
         "target1": "110",
         "target2": "120",
+        "r_to_target1": 2.0,
     }
     bars = [
         {"date": "2026-08-02", "open": 99, "high": 101, "low": 98, "close": 100},

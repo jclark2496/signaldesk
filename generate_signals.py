@@ -19,6 +19,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from target_integrity import validate_observed_target
+from universe_scan import calculate_risk_reward
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_SEED = ROOT / "seed_candidates.json"
 DEFAULT_OUT = ROOT / "signals.json"
@@ -100,6 +103,52 @@ def level(value: float) -> str:
     return f"{value:.2f}"
 
 
+def refresh_observed_risk_reward(seed: dict[str, Any], price: float) -> bool:
+    source = seed.get("risk_reward_input")
+    if not isinstance(source, dict):
+        return False
+
+    inputs = dict(source)
+    inputs["price"] = price
+    rr = calculate_risk_reward(inputs, seed.get("recClass_seed", "wait"), str(seed.get("setup") or "setup"), seed.get("intraday") or {})
+    seed["risk_reward"] = rr
+
+    rec_class = str(seed.get("recClass_seed") or "wait").lower()
+    if rec_class == "no":
+        return True
+
+    entry = rr["entry"]
+    stop = rr["stop"]
+    target1 = rr.get("target1")
+    target2 = rr.get("target2")
+    setup = str(seed.get("setup") or "").lower()
+    if rec_class == "buy":
+        trigger = f"{entry} confirmed hold"
+        seed["recLine_seed"] = f"Buy above {entry}"
+    elif "extended" in setup:
+        trigger = f"Controlled pullback near {entry} that holds support"
+        seed["recLine_seed"] = f"Wait for controlled pullback near {entry}"
+    else:
+        trigger = f"Wait for {entry} reclaim"
+        seed["recLine_seed"] = trigger
+
+    plan = seed.setdefault("plan", {})
+    plan["Buy trigger"] = trigger
+    plan["Stop"] = stop
+    plan["Target 1"] = target1 or "Not defined"
+    plan["Target 2"] = f"{target2} (modeled 2R)" if target2 else "Not defined"
+    plan["Sell/trim"] = "Trim at observed T1; stop rest at entry if momentum fades" if target1 else "No fresh trade until observed resistance provides enough room"
+    plan["Invalidation"] = f"Loses {stop} or market/sector rolls over"
+    plan["Risk/reward"] = f"{rr['r_to_target1']}R to first target — {rr['quality']}"
+    plan["Support/resistance"] = f"Support {rr['nearest_support']} · Resistance {rr['nearest_resistance']} · ATR {rr['atr14']}"
+
+    chart = seed.setdefault("chart", {})
+    chart["entry"] = entry
+    chart["stop"] = stop
+    chart["rr"] = f"{rr['r_to_target1']}R to T1 · {rr['quality']}"
+    return True
+
+
 def refresh_trade_levels_from_price(seed: dict[str, Any], price: float) -> None:
     """Keep live price enrichment from creating stale mock trade levels.
 
@@ -107,10 +156,13 @@ def refresh_trade_levels_from_price(seed: dict[str, Any], price: float) -> None:
     production-grade entries yet; they are guardrails so the UI stays internally coherent
     until real support/resistance/VWAP modules replace this function.
     """
+    refreshed_observed_levels = refresh_observed_risk_reward(seed, price)
     rec_class = seed.get("recClass_seed", "wait")
     setup = str(seed.get("setup", "setup")).lower()
     market_break = "market/sector rolls over"
-    if rec_class == "buy":
+    if refreshed_observed_levels:
+        pass
+    elif rec_class == "buy":
         trigger = price * 1.008
         stop = price * 0.976
         target1 = price * 1.035
@@ -272,15 +324,15 @@ def refresh_trade_levels_from_price(seed: dict[str, Any], price: float) -> None:
     rr = seed.get("risk_reward") or {}
     if rr and seed.get("recClass_seed") != "no":
         seed.setdefault("plan", {})["Stop"] = rr.get("stop", seed["plan"].get("Stop", "N/A"))
-        seed["plan"]["Target 1"] = rr.get("target1", seed["plan"].get("Target 1", "N/A"))
-        seed["plan"]["Target 2"] = rr.get("target2", seed["plan"].get("Target 2", "N/A"))
+        seed["plan"]["Target 1"] = rr.get("target1") or "Not defined"
+        seed["plan"]["Target 2"] = f"{rr['target2']} (modeled 2R)" if rr.get("target2") else "Not defined"
         seed["plan"]["Invalidation"] = f"Loses {rr.get('stop', seed['plan'].get('Stop', 'support'))} or market/sector rolls over"
         seed["plan"]["Risk/reward"] = f"{rr.get('r_to_target1', '-')}R to first target — {rr.get('quality', 'R/R unknown')}"
         seed["plan"]["Support/resistance"] = f"Support {rr.get('nearest_support', '-')} · Resistance {rr.get('nearest_resistance', '-')} · ATR {rr.get('atr14', '-')}"
         seed.setdefault("chart", {})["entry"] = rr.get("entry", seed.get("chart", {}).get("entry", "N/A"))
         seed["chart"]["stop"] = rr.get("stop", seed.get("chart", {}).get("stop", "N/A"))
         seed["chart"]["rr"] = f"{rr.get('r_to_target1', '-')}R to T1 · {rr.get('quality', 'R/R unknown')}"
-        if rr.get("quality", "").lower().startswith("poor") and seed.get("recLine_seed", "").lower().startswith(("buy", "wait for")):
+        if rr.get("r_to_target1", 0) < 1.0 and seed.get("recLine_seed", "").lower().startswith(("buy", "wait for")):
             seed["recClass_seed"] = "wait"
             seed["recLine_seed"] = "Wait for better R/R"
             seed["recText_seed"] = "Best effort: setup has activity, but reward-to-risk is not good enough for a fresh trade yet."
@@ -621,10 +673,8 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
     catalyst = seed.get("catalyst_detail") or {}
     rec_class = str(seed.get("recClass_seed") or "wait").lower()
 
-    try:
-        r_to_t1 = float(rr.get("r_to_target1", 0) or 0)
-    except (TypeError, ValueError):
-        r_to_t1 = 0.0
+    target_valid, target_integrity_reason, computed_r = validate_observed_target(rr)
+    r_to_t1 = computed_r if target_valid and computed_r is not None else 0.0
     trap_risk = score_input_value(seed, "trap_risk", 20)
     market_fit = score_input_value(seed, "market_fit", 5)
     volume = score_input_value(seed, "volume", 0)
@@ -658,7 +708,9 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
         blockers.append("intraday confirmation is not strong enough")
 
     rr_quality = str(rr.get("quality") or "R/R unknown")
-    if r_to_t1 >= 1.35:
+    if not target_valid:
+        blockers.append(f"target integrity failed: {target_integrity_reason}")
+    elif r_to_t1 >= 1.35:
         positives.append(f"reward/risk is acceptable ({r_to_t1:.2f}R to first target)")
     else:
         blockers.append(f"reward/risk is not clean enough ({r_to_t1:.2f}R to first target)")
@@ -685,6 +737,7 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
 
     active_buy_allowed = (
         rec_class == "buy"
+        and target_valid
         and market_fit >= 6
         and volume >= 12
         and technical >= 12
@@ -743,6 +796,8 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
         "blockers": blockers,
         "r_to_target1": r_to_t1,
         "rr_quality": rr_quality,
+        "target_integrity_valid": target_valid,
+        "target_integrity_reason": target_integrity_reason,
     }
 
 
@@ -781,7 +836,7 @@ def build_decision(seed: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]
 
     entry = chart.get("entry") or rr.get("entry") or plan.get("Buy trigger") or "the stated trigger"
     stop = chart.get("stop") or rr.get("stop") or plan.get("Stop") or "the defined stop"
-    target = rr.get("target1") or plan.get("Target 1") or "the first target"
+    target = rr.get("target1")
 
     if verdict == "Trap warning" or seed.get("recClass_seed") == "no":
         action = "Avoid this for now."
@@ -815,7 +870,7 @@ def build_decision(seed: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]
         entry_rule = plain_price(rec_text)
 
     risk_rule = f"The setup is broken if it loses {stop}."
-    target_rule = f"First target is {target}. Trim or reassess if momentum stalls before then."
+    target_rule = f"First observed-resistance target is {target}. Trim or reassess if momentum stalls before then." if target else "No observed resistance target is available above entry; wait for a setup with measurable room."
     avoid_rule = seed.get("main_trap") or plan.get("Do not buy") or "Do not chase a fast move without confirmation."
 
     why_bits = []

@@ -19,6 +19,8 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 
+from target_integrity import TARGET_MODEL_VERSION
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUT = ROOT / "candidate_universe.json"
 DEFAULT_SNAPSHOT = ROOT / "universe_scan_snapshot.json"
@@ -723,14 +725,15 @@ def calculate_risk_reward(c: dict[str, Any], rec: str, setup: str, intraday: dic
     support_candidates = [x for x in support_candidates if isinstance(x, (int, float)) and x < price]
     nearest_support = max(support_candidates) if support_candidates else price - atr
 
-    resistance_candidates = [c["hi10"], c["hi20"], c["hi60"], or_high, price + atr]
+    resistance_candidates = [c["hi10"], c["hi20"], c["hi60"], or_high]
     resistance_candidates = [x for x in resistance_candidates if isinstance(x, (int, float)) and x > price]
-    nearest_resistance = min(resistance_candidates) if resistance_candidates else price + (1.5 * atr)
+    nearest_resistance = min(resistance_candidates) if resistance_candidates else None
 
     if "extended" in setup_l:
         entry = min(price * 0.995, max(nearest_support, price - 0.7 * atr))
     elif rec == "buy":
-        entry = max(price * 1.006, or_high, nearest_resistance if nearest_resistance < price * 1.015 else price * 1.006)
+        breakout_level = nearest_resistance if nearest_resistance is not None and nearest_resistance < price * 1.015 else price * 1.006
+        entry = max(price * 1.006, or_high, breakout_level)
     elif rec == "no":
         entry = None
     elif "reclaim" in setup_l or "gap" in setup_l:
@@ -748,11 +751,15 @@ def calculate_risk_reward(c: dict[str, Any], rec: str, setup: str, intraday: dic
         stop = min(nearest_support, entry - 0.65 * atr)
         if stop >= entry:
             stop = entry - 0.75 * atr
-        target1 = max(nearest_resistance, entry + 1.2 * (entry - stop))
-        target2 = max(c["hi20"], entry + 2.0 * (entry - stop))
         risk = max(entry - stop, 0.01)
-        r1 = (target1 - entry) / risk
-        if r1 >= 1.8:
+        observed_targets = sorted(set(x for x in resistance_candidates if x > entry))
+        target1 = observed_targets[0] if observed_targets else None
+        modeled_2r = entry + 2.0 * risk
+        target2 = modeled_2r if target1 is not None and modeled_2r > target1 else None
+        r1 = (target1 - entry) / risk if target1 is not None else 0.0
+        if target1 is None:
+            quality = "No observed resistance target; wait"
+        elif r1 >= 1.8:
             quality = "Good R/R"
         elif r1 >= 1.15:
             quality = "Acceptable R/R"
@@ -767,13 +774,17 @@ def calculate_risk_reward(c: dict[str, Any], rec: str, setup: str, intraday: dic
         "atr14": fmt_price(atr),
         "entry": fmt_price(entry),
         "stop": fmt_price(stop),
-        "target1": fmt_price(target1),
-        "target2": fmt_price(target2),
+        "target1": fmt_price(target1) if target1 is not None else None,
+        "target2": fmt_price(target2) if target2 is not None else None,
+        "target1_source": "observed_resistance" if target1 is not None else None,
+        "target2_source": "modeled_2r" if target2 is not None else None,
+        "target_model_version": TARGET_MODEL_VERSION,
+        "observed_resistance_levels": [fmt_price(x) for x in sorted(set(resistance_candidates))],
         "r_to_target1": round(r1, 2),
         "quality": quality,
         "risk_delta": risk_delta,
         "trap_delta": trap_delta,
-        "read": f"Support near {fmt_price(nearest_support)}; resistance near {fmt_price(nearest_resistance)}; first-target R ≈ {r1:.1f}R.",
+        "read": f"Support near {fmt_price(nearest_support)}; next observed target {fmt_price(target1) if target1 is not None else 'not available'}; first-target R ≈ {r1:.1f}R.",
     }
 
 
@@ -817,9 +828,6 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
     timing_score = clamp((7 if rec == "buy" else 5 if rec == "wait" else 3) + int(intraday.get("timing_delta", 0)), 0, 10)
     catalyst_score = clamp(int(catalyst.get("score", 6)) + int(event_risk.get("score_delta", 0)))
     trap_risk = min(40, int(pattern["trap"]) + int(catalyst.get("risk", 0)) + int(intraday.get("trap_delta", 0)) + int(risk_reward.get("trap_delta", 0)) + int(event_risk.get("trap_delta", 0)))
-    stop = price * (0.976 if rec == "buy" else 0.975 if rec == "wait" else 0.965)
-    target1 = price * (1.035 if rec != "no" else 1.0)
-    target2 = price * (1.07 if rec == "buy" else 1.055 if rec == "trim" else 1.065 if rec == "wait" else 1.0)
     return {
         "ticker": t,
         "company": COMPANY.get(t, t),
@@ -858,9 +866,9 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
             "Buy trigger": line if rec != "no" else "None today",
             "Do not buy": f"If it is below VWAP/opening range or market/sector is weak. Intraday: {intraday.get('label', 'unavailable')}",
             "Stop": risk_reward["stop"] if rec != "no" else "N/A",
-            "Target 1": risk_reward["target1"] if rec != "no" else "N/A",
-            "Target 2": risk_reward["target2"] if rec != "no" else "N/A",
-            "Sell/trim": "Trim at T1; stop rest at entry if momentum fades" if rec != "no" else "Reduce if already holding and weakness continues",
+            "Target 1": risk_reward["target1"] if rec != "no" and risk_reward["target1"] else "Not defined",
+            "Target 2": f"{risk_reward['target2']} (modeled 2R)" if rec != "no" and risk_reward["target2"] else "Not defined",
+            "Sell/trim": "Trim at observed T1; stop rest at entry if momentum fades" if rec != "no" and risk_reward["target1"] else "No fresh trade until observed resistance provides enough room",
             "Invalidation": f"Loses {risk_reward['stop']} or market/sector rolls over" if rec != "no" else "Chasing first bounce without a base",
             "Risk/reward": f"{risk_reward['r_to_target1']}R to first target — {risk_reward['quality']}",
             "Support/resistance": f"Support {risk_reward['nearest_support']} · Resistance {risk_reward['nearest_resistance']} · ATR {risk_reward['atr14']}",
@@ -881,6 +889,10 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
         "news": news or [],
         "intraday": intraday,
         "risk_reward": risk_reward,
+        "risk_reward_input": {
+            key: c.get(key)
+            for key in ["price", "atr14", "lo10", "lo20", "sma20", "hi10", "hi20", "hi60"]
+        },
         "event_risk": event_risk,
     }
 

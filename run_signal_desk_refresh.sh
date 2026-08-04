@@ -9,14 +9,15 @@ LOCAL_PATTERN_STATS="$WEB_DIR/pattern_stats.json"
 CANDIDATES="$ROOT/candidate_universe.json"
 RUN_DIR="$ROOT/runs"
 RESULT_DIR="$ROOT/results"
+TARGET_MODEL_VERSION="observed_resistance_v2"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 SUMMARY="$RUN_DIR/refresh_${TS}.json"
 LOG="$RUN_DIR/refresh_${TS}.log"
 NOTE_MD="$RUN_DIR/desk_note_${TS}.md"
 NOTE_LATEST="$RUN_DIR/desk_note_latest.md"
-SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots.jsonl"
-SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TS}.json"
-SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_latest.json"
+SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
+SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
+SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
 DEPLOY=0
 LIMIT=18
@@ -83,12 +84,15 @@ python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$R
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
 "$ROOT/generate_signals.py" --seed "$CANDIDATES" --live-regime
 
-python3 - "$LOCAL_FEED" "$UI_HTML" "$SUMMARY" "$DEPLOY" "$NOTE_MD" "$NOTE_LATEST" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" <<'PY'
+python3 - "$LOCAL_FEED" "$UI_HTML" "$SUMMARY" "$DEPLOY" "$NOTE_MD" "$NOTE_LATEST" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
 import json
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, sys.argv[10])
+from target_integrity import validate_observed_target
 
 feed_path = Path(sys.argv[1])
 html_path = Path(sys.argv[2])
@@ -209,8 +213,8 @@ for ticker, d in data.items():
     rr = d.get("risk_reward", {})
     try:
         r1 = float(rr.get("r_to_target1", 0))
-        if r1 < 1.0 and d.get("recLine", "").lower().startswith(("buy", "wait for")):
-            errors.append(f"{ticker}: actionable/wait trigger with sub-1R reward")
+        if r1 < 1.0 and (d.get("recClass") == "buy" or d.get("quality_gate", {}).get("active_buy_allowed")):
+            errors.append(f"{ticker}: actionable setup with sub-1R reward")
     except (TypeError, ValueError):
         errors.append(f"{ticker}: invalid r_to_target1")
 
@@ -331,8 +335,12 @@ for ticker, d in sorted(data.items()):
         "decision_watch_next": decision.get("what_to_watch_next"),
         "entry": chart.get("entry") or plan.get("Buy trigger"),
         "stop": chart.get("stop") or plan.get("Stop"),
-        "target1": plan.get("Target 1"),
-        "target2": plan.get("Target 2"),
+        "target1": rr.get("target1"),
+        "target2": rr.get("target2"),
+        "target1_source": rr.get("target1_source"),
+        "target2_source": rr.get("target2_source"),
+        "target_model_version": rr.get("target_model_version"),
+        "observed_resistance_levels": rr.get("observed_resistance_levels"),
         "invalidation": plan.get("Invalidation"),
         "rr_label": chart.get("rr"),
         "r_to_target1": rr.get("r_to_target1"),
@@ -352,6 +360,9 @@ for ticker, d in sorted(data.items()):
         "setup": d.get("setup"),
         "why": d.get("why"),
     }
+    target_valid, target_reason, _ = validate_observed_target(record)
+    if not target_valid:
+        raise SystemExit(f"{ticker}: refusing invalid v2 snapshot: {target_reason}")
     records.append(record)
 
 with snapshot_log_path.open("a") as f:

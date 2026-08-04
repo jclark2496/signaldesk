@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 import base64
+import contextlib
+import fcntl
 import hashlib
 import json
 import hmac
 import http.cookies
+import ipaddress
+import math
 import mimetypes
 import os
 import posixpath
 import re
+import secrets
 import threading
 import time
 import urllib.parse
 import subprocess
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -24,16 +30,66 @@ BRAND_NAME = os.environ.get('PORTAL_BRAND_NAME', 'Signal Desk')
 PORT = int(os.environ.get('PORT', '8321'))
 REFRESH_RUNNER = Path(os.environ.get('SIGNAL_DESK_REFRESH_RUNNER', '/opt/signal-desk-data/refresh_api_runner.py')).resolve()
 REFRESH_STATUS = Path(os.environ.get('SIGNAL_DESK_REFRESH_STATUS', '/opt/signal.sandalsrocks.com/refresh_status.json')).resolve()
+REFRESH_START_LOCK_PATH = Path(os.environ.get('SIGNAL_DESK_REFRESH_START_LOCK', str(REFRESH_STATUS.with_suffix('.start.lock')))).resolve()
 TEAM_IDEAS_PATH = Path(os.environ.get('SIGNAL_DESK_TEAM_IDEAS', '/opt/signal-desk-data/team_ideas.json')).resolve()
+TEAM_IDEAS_LOCK_PATH = Path(os.environ.get('SIGNAL_DESK_TEAM_IDEAS_LOCK', str(TEAM_IDEAS_PATH.with_suffix('.lock')))).resolve()
 TEAM_IDEA_SETUPS = {'Momentum', 'Swing', 'Event-driven', 'Longer-term watch'}
 TEAM_IDEA_TICKER = re.compile(r'^[A-Z][A-Z0-9.-]{0,9}$')
-TEAM_IDEAS_LOCK = threading.Lock()
-REFRESH_START_LOCK = threading.Lock()
+TEAM_IDEAS_THREAD_LOCK = threading.Lock()
+REFRESH_START_THREAD_LOCK = threading.Lock()
 MAX_TEAM_IDEAS = 50
+LOGIN_MAX_FAILURES = int(os.environ.get('PORTAL_LOGIN_MAX_FAILURES', '5'))
+LOGIN_BACKOFF_BASE = float(os.environ.get('PORTAL_LOGIN_BACKOFF_BASE', '1'))
+LOGIN_BACKOFF_MAX = float(os.environ.get('PORTAL_LOGIN_BACKOFF_MAX', '30'))
+LOGIN_ATTEMPT_WINDOW = float(os.environ.get('PORTAL_LOGIN_ATTEMPT_WINDOW', '300'))
+REFRESH_START_TIMEOUT = float(os.environ.get('SIGNAL_DESK_REFRESH_START_TIMEOUT', '30'))
+LOGIN_FAILURES = {}
+LOGIN_FAILURES_LOCK = threading.Lock()
 
 
 def utc_now() -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+class RequestError(ValueError):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def login_retry_after(client: str, now: float | None = None) -> int:
+    current = time.monotonic() if now is None else now
+    with LOGIN_FAILURES_LOCK:
+        state = LOGIN_FAILURES.get(client)
+        if not state:
+            return 0
+        if current - state['last_failure'] > LOGIN_ATTEMPT_WINDOW:
+            LOGIN_FAILURES.pop(client, None)
+            return 0
+        return max(0, math.ceil(state['blocked_until'] - current))
+
+
+def record_login_failure(client: str, now: float | None = None) -> None:
+    current = time.monotonic() if now is None else now
+    with LOGIN_FAILURES_LOCK:
+        stale = [key for key, value in LOGIN_FAILURES.items() if current - value['last_failure'] > LOGIN_ATTEMPT_WINDOW]
+        for key in stale:
+            LOGIN_FAILURES.pop(key, None)
+        state = LOGIN_FAILURES.get(client, {'failures': 0, 'last_failure': current, 'blocked_until': current})
+        failures = state['failures'] + 1
+        delay = 0.0
+        if failures >= LOGIN_MAX_FAILURES:
+            delay = min(LOGIN_BACKOFF_MAX, LOGIN_BACKOFF_BASE * (2 ** (failures - LOGIN_MAX_FAILURES)))
+        LOGIN_FAILURES[client] = {
+            'failures': failures,
+            'last_failure': current,
+            'blocked_until': current + delay,
+        }
+
+
+def clear_login_failures(client: str) -> None:
+    with LOGIN_FAILURES_LOCK:
+        LOGIN_FAILURES.pop(client, None)
 
 
 def read_team_ideas() -> dict:
@@ -55,6 +111,39 @@ def write_team_ideas(payload: dict) -> None:
     tmp.write_text(json.dumps(payload, indent=2) + '\n')
     os.chmod(tmp, 0o640)
     tmp.replace(TEAM_IDEAS_PATH)
+
+
+@contextlib.contextmanager
+def team_ideas_transaction():
+    with TEAM_IDEAS_THREAD_LOCK:
+        TEAM_IDEAS_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with TEAM_IDEAS_LOCK_PATH.open('a+') as lock_file:
+            os.chmod(TEAM_IDEAS_LOCK_PATH, 0o640)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def refresh_start_transaction():
+    with REFRESH_START_THREAD_LOCK:
+        REFRESH_START_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with REFRESH_START_LOCK_PATH.open('a+') as lock_file:
+            os.chmod(REFRESH_START_LOCK_PATH, 0o640)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    tmp.write_text(json.dumps(payload, indent=2) + '\n')
+    tmp.replace(path)
 
 
 LOGIN_HTML = '''<!doctype html>
@@ -121,7 +210,10 @@ def valid_token(token: str) -> bool:
         return False
 
 def login_page(error='') -> bytes:
-    msg = '<div class="error">Try that access code again.</div>' if error else ''
+    if error == 'rate':
+        msg = '<div class="error">Too many attempts. Wait briefly and try again.</div>'
+    else:
+        msg = '<div class="error">Try that access code again.</div>' if error else ''
     return LOGIN_HTML.format(brand=BRAND_NAME, error=msg).encode('utf-8')
 
 class Handler(BaseHTTPRequestHandler):
@@ -134,6 +226,18 @@ class Handler(BaseHTTPRequestHandler):
         cookie = http.cookies.SimpleCookie(self.headers.get('Cookie', ''))
         morsel = cookie.get(COOKIE_NAME)
         return bool(morsel and valid_token(morsel.value))
+
+    def login_client_key(self) -> str:
+        peer = str(self.client_address[0])
+        if peer not in {'127.0.0.1', '::1'}:
+            return peer
+        forwarded = self.headers.get('X-Forwarded-For', '').strip()
+        if ',' in forwarded:
+            return peer
+        try:
+            return str(ipaddress.ip_address(forwarded)) if forwarded else peer
+        except ValueError:
+            return peer
 
     def send_common_headers(self):
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -160,9 +264,16 @@ class Handler(BaseHTTPRequestHandler):
             payload = {'status': 'idle'}
         if payload.get('status') == 'running':
             try:
-                pid = int(payload.get('pid', 0))
+                pid_value = payload.get('pid')
+                pid = int(pid_value) if pid_value else 0
                 if pid:
                     os.kill(pid, 0)
+                elif payload.get('source') == 'gateway':
+                    started = datetime.fromisoformat(payload.get('started_at', '').replace('Z', '+00:00'))
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - started).total_seconds() > REFRESH_START_TIMEOUT:
+                        payload = {**payload, 'status': 'error', 'error': 'refresh runner did not start'}
             except Exception:
                 payload = {**payload, 'status': 'error', 'error': 'refresh process is no longer running'}
         return payload
@@ -171,54 +282,66 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(self.refresh_status_payload())
 
     def start_refresh(self):
-        with REFRESH_START_LOCK:
+        with refresh_start_transaction():
             current = self.refresh_status_payload()
             if current.get('status') == 'running':
                 return current, 202
             if not REFRESH_RUNNER.exists():
                 return {'status': 'error', 'error': 'refresh runner is not installed'}, 500
-            try:
-                proc = subprocess.Popen(['/usr/bin/python3', str(REFRESH_RUNNER)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            except Exception as exc:  # noqa: BLE001
-                return {'status': 'error', 'error': f'could not start refresh: {exc}'}, 500
+            run_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(4)}"
+            started_at = utc_now()
             payload = {
-                'run_id': time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()),
+                'run_id': run_id,
                 'status': 'running',
-                'started_at': utc_now(),
-                'pid': proc.pid,
+                'started_at': started_at,
+                'pid': None,
                 'source': 'gateway',
             }
             try:
-                REFRESH_STATUS.parent.mkdir(parents=True, exist_ok=True)
-                REFRESH_STATUS.write_text(json.dumps(payload, indent=2) + '\n')
-            except Exception:
-                pass
-            return payload, 202
+                write_json_atomic(REFRESH_STATUS, payload)
+                env = {
+                    **os.environ,
+                    'SIGNAL_DESK_REFRESH_RUN_ID': run_id,
+                    'SIGNAL_DESK_REFRESH_STARTED_AT': started_at,
+                }
+                proc = subprocess.Popen(['/usr/bin/python3', str(REFRESH_RUNNER)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+            except Exception as exc:  # noqa: BLE001
+                error = {**payload, 'status': 'error', 'finished_at': utc_now(), 'error': f'could not start refresh: {exc}'}
+                write_json_atomic(REFRESH_STATUS, error)
+                return error, 500
+            return {**payload, 'pid': proc.pid}, 202
 
     def handle_refresh_start(self):
         payload, status = self.start_refresh()
         self.send_json(payload, status=status)
 
     def read_json_body(self, max_bytes=4096):
+        raw = self.read_request_body(max_bytes)
+        try:
+            payload = json.loads(raw.decode('utf-8'))
+        except Exception as exc:  # noqa: BLE001
+            raise RequestError('Request body must be valid JSON') from exc
+        if not isinstance(payload, dict):
+            raise RequestError('JSON body must be an object')
+        return payload
+
+    def read_request_body(self, max_bytes=4096):
         try:
             length = int(self.headers.get('Content-Length', '0') or '0')
         except ValueError as exc:
-            raise ValueError('Invalid Content-Length') from exc
+            raise RequestError('Invalid Content-Length') from exc
         if length <= 0:
-            raise ValueError('JSON body is required')
+            raise RequestError('Request body is required')
         if length > max_bytes:
-            raise ValueError('Request is too large')
-        try:
-            payload = json.loads(self.rfile.read(length).decode('utf-8'))
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError('Request body must be valid JSON') from exc
-        if not isinstance(payload, dict):
-            raise ValueError('JSON body must be an object')
-        return payload
+            raise RequestError('Request is too large', status=413)
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise RequestError('Request body is incomplete')
+        return body
 
     def handle_team_ideas_get(self):
         try:
-            with TEAM_IDEAS_LOCK:
+            with team_ideas_transaction():
                 payload = read_team_ideas()
             payload['ideas'] = sorted(payload['ideas'], key=lambda item: item.get('updated_at') or '', reverse=True)
             self.send_json(payload)
@@ -240,7 +363,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(note) > 180:
                 raise ValueError('Why it is interesting must be 180 characters or fewer')
             now = utc_now()
-            with TEAM_IDEAS_LOCK:
+            with team_ideas_transaction():
                 store = read_team_ideas()
                 ideas = store['ideas']
                 index = next((i for i, item in enumerate(ideas) if str(item.get('ticker', '')).upper() == ticker), -1)
@@ -267,6 +390,8 @@ class Handler(BaseHTTPRequestHandler):
             refresh, refresh_status = self.start_refresh()
             response_status = 202 if refresh_status < 400 else refresh_status
             self.send_json({'status': 'queued', 'idea': idea, 'refresh': refresh}, status=response_status)
+        except RequestError as exc:
+            self.send_json({'status': 'error', 'error': str(exc)}, status=exc.status)
         except ValueError as exc:
             self.send_json({'status': 'error', 'error': str(exc)}, status=400)
 
@@ -275,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
         if not TEAM_IDEA_TICKER.fullmatch(ticker):
             self.send_json({'status': 'error', 'error': 'Invalid ticker'}, status=400)
             return
-        with TEAM_IDEAS_LOCK:
+        with team_ideas_transaction():
             try:
                 store = read_team_ideas()
             except ValueError as exc:
@@ -292,13 +417,15 @@ class Handler(BaseHTTPRequestHandler):
         response_status = 202 if refresh_status < 400 else refresh_status
         self.send_json({'status': 'deleted', 'ticker': ticker, 'refresh': refresh}, status=response_status)
 
-    def send_login(self, status=200, error=''):
+    def send_login(self, status=200, error='', retry_after=0):
         body = login_page(error)
         self.send_response(status)
         self.send_common_headers()
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
+        if retry_after:
+            self.send_header('Retry-After', str(retry_after))
         self.end_headers()
         self.wfile.write(body)
 
@@ -350,17 +477,27 @@ class Handler(BaseHTTPRequestHandler):
         if path != '/login':
             self.send_error(404)
             return
-        length = int(self.headers.get('Content-Length', '0') or '0')
-        body = self.rfile.read(min(length, 4096)).decode('utf-8', 'ignore')
+        client = self.login_client_key()
+        retry_after = login_retry_after(client)
+        if retry_after:
+            self.send_login(429, error='rate', retry_after=retry_after)
+            return
+        try:
+            body = self.read_request_body().decode('utf-8', 'ignore')
+        except RequestError as exc:
+            self.send_login(exc.status, error='1')
+            return
         fields = urllib.parse.parse_qs(body)
         code = (fields.get('code', [''])[0] or '').strip()
         if hmac.compare_digest(code.lower(), ACCESS_CODE.lower()):
+            clear_login_failures(client)
             self.send_response(302)
             self.send_common_headers()
             self.send_header('Location', '/')
             self.send_header('Set-Cookie', f'{COOKIE_NAME}={make_token()}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; Secure; SameSite=Lax')
             self.end_headers()
         else:
+            record_login_failure(client)
             self.send_login(401, error='1')
 
     def do_DELETE(self):

@@ -9,14 +9,15 @@ UI_HTML="$WEB_DIR/index.html"
 LIMIT="${1:-18}"
 RUN_DIR="$ROOT/runs"
 RESULT_DIR="$ROOT/results"
+TARGET_MODEL_VERSION="observed_resistance_v2"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 CANDIDATES="$ROOT/candidate_universe.json"
 GENERATED_FEED="$ROOT/signals.json"
 SUMMARY="$RUN_DIR/refresh_${TS}.json"
 LOG_COPY="$RUN_DIR/refresh_${TS}.pipeline.log"
-SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots.jsonl"
-SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TS}.json"
-SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_latest.json"
+SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
+SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
+SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
 
 mkdir -p "$RUN_DIR" "$RESULT_DIR" "$SIGNAL_13F_CACHE"
@@ -31,12 +32,15 @@ python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$R
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
 "$ROOT/generate_signals.py" --seed "$CANDIDATES" --out "$GENERATED_FEED" --no-sidecar --live-regime
 
-python3 - "$GENERATED_FEED" "$UI_HTML" "$SUMMARY" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" <<'PY'
+python3 - "$GENERATED_FEED" "$UI_HTML" "$SUMMARY" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
 import json
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, sys.argv[7])
+from target_integrity import validate_observed_target
 
 feed_path = Path(sys.argv[1])
 html_path = Path(sys.argv[2])
@@ -178,7 +182,7 @@ for ticker, d in sorted(data.items()):
     rr = d.get("risk_reward") or {}
     event = d.get("event_risk") or {}
     gate = d.get("quality_gate") or {}
-    records.append({
+    record = {
         "snapshot_id": sid,
         "captured_at": summary["generated_at"],
         "generated_at": generated,
@@ -199,8 +203,12 @@ for ticker, d in sorted(data.items()):
         "quality_positives": gate.get("positives"),
         "entry": chart.get("entry") or plan.get("Buy trigger"),
         "stop": chart.get("stop") or plan.get("Stop"),
-        "target1": plan.get("Target 1"),
-        "target2": plan.get("Target 2"),
+        "target1": rr.get("target1"),
+        "target2": rr.get("target2"),
+        "target1_source": rr.get("target1_source"),
+        "target2_source": rr.get("target2_source"),
+        "target_model_version": rr.get("target_model_version"),
+        "observed_resistance_levels": rr.get("observed_resistance_levels"),
         "invalidation": plan.get("Invalidation"),
         "rr_label": chart.get("rr"),
         "r_to_target1": rr.get("r_to_target1"),
@@ -219,7 +227,11 @@ for ticker, d in sorted(data.items()):
         "catalyst_read": (d.get("catalyst_detail") or {}).get("plain_english"),
         "setup": d.get("setup"),
         "why": d.get("why"),
-    })
+    }
+    target_valid, target_reason, _ = validate_observed_target(record)
+    if not target_valid:
+        raise SystemExit(f"{ticker}: refusing invalid v2 snapshot: {target_reason}")
+    records.append(record)
 with snapshot_log_path.open("a") as f:
     for record in records:
         f.write(json.dumps(record, sort_keys=True) + "\n")

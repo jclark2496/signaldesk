@@ -6,7 +6,7 @@ SignalDesk is the owner's private ranked trading desk. It scans a market univers
 
 Repository root: `~/Documents/signal-desk-data`
 
-- `web/index.html` — canonical self-contained UI source (current baseline: `1.44-shared-team-ideas`)
+- `web/index.html` — canonical self-contained UI source (current baseline: `1.45-integrity-hardening`)
 - `web/signals.json` — generated external feed; ignored by Git
 - `web/pattern_stats.json` — generated outcome aggregates; ignored by Git
 - `universe_scan.py` — candidate scan, chart/news/event inputs, and Team Ideas attachment
@@ -98,6 +98,8 @@ This application can influence real-money decisions. Never fabricate data or rem
 - The Intraday Tape panel remains sample/layout data and must retain a prominent `SAMPLE DATA` label until a real time-and-sales source exists.
 - History rates must disclose sample size and pending/completed outcomes. Do not present pending observations as validated evidence.
 - Let missing or invalid levels fail visibly; never guess a trade level the parser could not establish.
+- Target 1 is the next observed resistance above entry. Modeled 2R is a separately labeled stretch target and is unavailable when no observed Target 1 exists.
+- Outcome ledgers are target-model-versioned. Never mix legacy synthetic-target history into `observed_resistance_v2` statistics.
 
 ## Hard-won implementation notes
 
@@ -107,4 +109,4 @@ This application can influence real-money decisions. Never fabricate data or rem
 - Apply `color-scheme` to `<html>`, not only the themed body.
 - Hidden tab panels remain in the DOM; scope browser probes to `.tabPanel.active`.
 - Tests should set theme state explicitly because the app persists it.
-- Keep Team Ideas API writes authenticated, validated, size-limited, and atomic.
+- Keep Team Ideas API writes authenticated, validated, size-limited, and atomic under the gateway/runner shared file lock.

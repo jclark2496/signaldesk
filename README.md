@@ -28,7 +28,7 @@ The home board contains ranked day-trade, swing, Team Ideas, and trap-warning li
 
 ## Current status
 
-- UI baseline: `1.44-shared-team-ideas`
+- UI baseline: `1.45-integrity-hardening`
 - Production: `https://signal.sandalsrocks.com/` behind an authenticated gateway
 - Runtime: Python standard library plus shell tooling; no application package install is required
 - Browser QA: Playwright is used only for development verification
@@ -46,10 +46,12 @@ SignalDesk can influence real-money decisions, so incomplete data is treated as 
 | Public-official disclosures | `kadoa-org/congress-trading-monitor` public dataset |
 | Institutional context | SEC Form 13F datasets and filing links |
 | Team Ideas | Authenticated shared queue, analyzed by the normal pipeline |
-| Outcome history | Local snapshot/outcome ledger with completed and pending counts |
+| Outcome history | Versioned `observed_resistance_v2` snapshot/outcome ledger with completed and pending counts |
 | Intraday time-and-sales tape | **Sample layout data; visibly labeled `SAMPLE DATA`** |
 
 These upstream interfaces can be delayed, incomplete, rate-limited, or changed without notice. The scanner preserves fallback/error states instead of silently converting missing data into a positive signal.
+
+`observed_resistance_v2` evidence is accepted only when Target 1 carries the expected version and observed-resistance source, belongs to the recorded resistance set, satisfies `stop < entry < target1`, and has an R multiple that recomputes from those levels. The same contract is enforced before an active BUY, before snapshot append, and during outcome evaluation.
 
 ## Architecture
 
@@ -78,7 +80,7 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 ### Team Ideas lifecycle
 
 1. An authenticated user submits a ticker, setup type, and short reason.
-2. The gateway validates and atomically upserts the shared `team_ideas.json` store.
+2. The gateway validates and atomically upserts the shared `team_ideas.json` store under a cross-process lock.
 3. The refresh runner marks queued items as analyzing and starts the normal scanner.
 4. Team-submitted tickers are protected from the ordinary ranking limit while being evaluated.
 5. The generated feed either contains a complete, quality-gated ticker record or reports a data-unavailable/error state.
@@ -97,7 +99,9 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 ├── tests/
 │   ├── test_score_component_scales.py
 │   ├── test_smart_money_resilience.py
-│   └── test_team_ideas_pipeline.py
+│   ├── test_team_ideas_pipeline.py
+│   ├── test_risk_reward_integrity.py
+│   └── test_web_link_safety.py
 ├── universe_scan.py                # candidate scan and raw market context
 ├── generate_signals.py             # scoring, decisions, quality gates, final feed
 ├── update_13f_context.py           # SEC institutional context
@@ -244,14 +248,20 @@ Important variables:
 |---|---|
 | `PORTAL_ACCESS_CODE` | Shared portal login code |
 | `PORTAL_SESSION_SECRET` | HMAC secret for signed session cookies |
+| `PORTAL_LOGIN_MAX_FAILURES` / `PORTAL_LOGIN_BACKOFF_*` | Capped progressive login throttling |
 | `SITE_ROOT` | Directory containing deployed web artifacts |
 | `SIGNAL_DESK_REFRESH_RUNNER` | Asynchronous refresh-runner path |
 | `SIGNAL_DESK_REFRESH_STATUS` | Shared refresh status JSON path |
+| `SIGNAL_DESK_REFRESH_START_LOCK` | Cross-process refresh-start/status ownership lock |
+| `SIGNAL_DESK_REFRESH_START_TIMEOUT` | Seconds before an orphaned provisional refresh is recoverable |
 | `SIGNAL_DESK_TEAM_IDEAS` | Private Team Ideas state path |
+| `SIGNAL_DESK_TEAM_IDEAS_LOCK` | Shared gateway/runner transaction lock path |
 | `SIGNAL_DESK_REFRESH_SCRIPT` | VPS refresh pipeline path |
 | `SIGNAL_DESK_REFRESH_LIMIT` | Candidate limit before protected Team Ideas are added |
 
-The gateway binds to localhost by default and is intended to sit behind TLS termination. Authentication is enforced before static content and API access. Session cookies are `HttpOnly`, `Secure`, and `SameSite=Lax`.
+The gateway binds to localhost by default and is intended to sit behind TLS termination. Authentication is enforced before static content and API access, and failed logins receive capped progressive backoff. Session cookies are `HttpOnly`, `Secure`, and `SameSite=Lax`.
+
+Production relies on Caddy's default reverse-proxy behavior, which ignores incoming `X-Forwarded-*` values before setting them for the upstream. The gateway consumes a forwarded client address only from a localhost peer and only when it is one valid IP; lists and malformed values collapse to the direct peer key. Do not enable Caddy `trusted_proxies` or place another proxy/CDN in front without reviewing this throttle trust boundary.
 
 ## Deployment model
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
@@ -10,11 +12,13 @@ from pathlib import Path
 
 APP_DIR = Path(os.environ.get("SIGNAL_DESK_GATEWAY_DIR", "/opt/signal.sandalsrocks.com"))
 STATUS_PATH = Path(os.environ.get("SIGNAL_DESK_REFRESH_STATUS", str(APP_DIR / "refresh_status.json")))
+STATUS_LOCK_PATH = Path(os.environ.get("SIGNAL_DESK_REFRESH_START_LOCK", str(STATUS_PATH.with_suffix(".start.lock"))))
 LOG_DIR = Path(os.environ.get("SIGNAL_DESK_REFRESH_LOG_DIR", str(APP_DIR / "refresh_logs")))
 LOCK_PATH = Path(os.environ.get("SIGNAL_DESK_REFRESH_LOCK", str(APP_DIR / "refresh.lock")))
 SCRIPT = Path(os.environ.get("SIGNAL_DESK_REFRESH_SCRIPT", "/opt/signal-desk-data/run_signal_desk_refresh_vps.sh"))
 WEB_DIR = Path(os.environ.get("SIGNAL_DESK_WEB_DIR", "/var/www/signal.sandalsrocks.com"))
 TEAM_IDEAS_PATH = Path(os.environ.get("SIGNAL_DESK_TEAM_IDEAS", "/opt/signal-desk-data/team_ideas.json"))
+TEAM_IDEAS_LOCK_PATH = Path(os.environ.get("SIGNAL_DESK_TEAM_IDEAS_LOCK", str(TEAM_IDEAS_PATH.with_suffix(".lock"))))
 LIMIT = os.environ.get("SIGNAL_DESK_REFRESH_LIMIT", "18")
 TIMEOUT = int(os.environ.get("SIGNAL_DESK_REFRESH_TIMEOUT", "600"))
 MAX_ATTEMPTS = int(os.environ.get("SIGNAL_DESK_TEAM_IDEA_MAX_ATTEMPTS", "3"))
@@ -33,8 +37,29 @@ def write_json_atomic(path: Path, payload: dict, mode: int | None = None) -> Non
     tmp.replace(path)
 
 
-def write_status(payload: dict) -> None:
-    write_json_atomic(STATUS_PATH, payload)
+@contextlib.contextmanager
+def status_transaction():
+    STATUS_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with STATUS_LOCK_PATH.open("a+") as lock_file:
+        os.chmod(STATUS_LOCK_PATH, 0o640)
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def write_status(payload: dict, expected_run_id: str | None = None) -> bool:
+    with status_transaction():
+        if expected_run_id:
+            try:
+                current = json.loads(STATUS_PATH.read_text())
+            except Exception:
+                return False
+            if current.get("run_id") != expected_run_id:
+                return False
+        write_json_atomic(STATUS_PATH, payload)
+        return True
 
 
 def read_team_ideas() -> dict:
@@ -53,21 +78,34 @@ def write_team_ideas(payload: dict) -> None:
     write_json_atomic(TEAM_IDEAS_PATH, payload, 0o640)
 
 
+@contextlib.contextmanager
+def team_ideas_transaction():
+    TEAM_IDEAS_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with TEAM_IDEAS_LOCK_PATH.open("a+") as lock_file:
+        os.chmod(TEAM_IDEAS_LOCK_PATH, 0o640)
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def mark_queued_as_analyzing() -> list[str]:
-    store = read_team_ideas()
-    changed = False
-    tickers = []
-    for idea in store["ideas"]:
-        ticker = str(idea.get("ticker") or "").upper()
-        if not ticker:
-            continue
-        tickers.append(ticker)
-        if idea.get("status") in {"queued", "data_unavailable", "error"}:
-            idea["status"] = "analyzing"
-            idea["error"] = None
-            changed = True
-    if changed:
-        write_team_ideas(store)
+    with team_ideas_transaction():
+        store = read_team_ideas()
+        changed = False
+        tickers = []
+        for idea in store["ideas"]:
+            ticker = str(idea.get("ticker") or "").upper()
+            if not ticker:
+                continue
+            tickers.append(ticker)
+            if idea.get("status") in {"queued", "data_unavailable", "error"}:
+                idea["status"] = "analyzing"
+                idea["error"] = None
+                changed = True
+        if changed:
+            write_team_ideas(store)
     return tickers
 
 
@@ -106,36 +144,39 @@ def pending_tickers(feed: dict) -> list[str]:
 
 
 def sync_team_idea_results(feed: dict, pipeline_ok: bool) -> dict:
-    store = read_team_ideas()
-    generated_at = feed.get("generated_at")
-    data = feed.get("data") or {}
-    counts = {"analyzed": 0, "data_unavailable": 0, "error": 0}
-    for idea in store["ideas"]:
-        ticker = str(idea.get("ticker") or "").upper()
-        candidate = data.get(ticker) or {}
-        if idea_is_in_feed(idea, feed):
-            idea["status"] = "analyzed"
-            idea["analyzed_at"] = generated_at or now()
-            idea["error"] = None
-            idea["analysis"] = {
-                "score": candidate.get("score"),
-                "rec_class": candidate.get("recClass"),
-                "desk_call": candidate.get("recLine"),
-                "active_buy_allowed": bool((candidate.get("quality_gate") or {}).get("active_buy_allowed")),
-                "generated_at": generated_at,
-            }
-            counts["analyzed"] += 1
-        elif pipeline_ok:
-            idea["status"] = "data_unavailable"
-            idea["analysis"] = None
-            idea["error"] = "No complete market-data record was available for this ticker."
-            counts["data_unavailable"] += 1
-        else:
-            idea["status"] = "error"
-            idea["analysis"] = None
-            idea["error"] = "The market-data refresh failed before analysis completed."
-            counts["error"] += 1
-    write_team_ideas(store)
+    with team_ideas_transaction():
+        store = read_team_ideas()
+        generated_at = feed.get("generated_at")
+        data = feed.get("data") or {}
+        counts = {"analyzed": 0, "data_unavailable": 0, "error": 0}
+        for idea in store["ideas"]:
+            if idea.get("status") != "analyzing":
+                continue
+            ticker = str(idea.get("ticker") or "").upper()
+            candidate = data.get(ticker) or {}
+            if idea_is_in_feed(idea, feed):
+                idea["status"] = "analyzed"
+                idea["analyzed_at"] = generated_at or now()
+                idea["error"] = None
+                idea["analysis"] = {
+                    "score": candidate.get("score"),
+                    "rec_class": candidate.get("recClass"),
+                    "desk_call": candidate.get("recLine"),
+                    "active_buy_allowed": bool((candidate.get("quality_gate") or {}).get("active_buy_allowed")),
+                    "generated_at": generated_at,
+                }
+                counts["analyzed"] += 1
+            elif pipeline_ok:
+                idea["status"] = "data_unavailable"
+                idea["analysis"] = None
+                idea["error"] = "No complete market-data record was available for this ticker."
+                counts["data_unavailable"] += 1
+            else:
+                idea["status"] = "error"
+                idea["analysis"] = None
+                idea["error"] = "The market-data refresh failed before analysis completed."
+                counts["error"] += 1
+        write_team_ideas(store)
     return counts
 
 
@@ -171,16 +212,18 @@ def run_pipeline(log_path: Path, attempt: int) -> subprocess.CompletedProcess:
 
 def main() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = os.environ.get("SIGNAL_DESK_REFRESH_RUN_ID") or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     log_path = LOG_DIR / f"refresh_{run_id}.log"
     base = {
         "run_id": run_id,
         "status": "running",
-        "started_at": now(),
+        "started_at": os.environ.get("SIGNAL_DESK_REFRESH_STARTED_AT") or now(),
         "pid": os.getpid(),
+        "source": "runner",
         "log_path": str(log_path),
     }
-    write_status(base)
+    if not write_status(base, run_id):
+        return 1
     attempts = 0
     proc: subprocess.CompletedProcess | None = None
     pending: list[str] = []
@@ -188,7 +231,8 @@ def main() -> int:
         while attempts < MAX_ATTEMPTS:
             attempts += 1
             requested = mark_queued_as_analyzing()
-            write_status({**base, "attempt": attempts, "requested_tickers": requested})
+            if not write_status({**base, "attempt": attempts, "requested_tickers": requested}, run_id):
+                return 1
             proc = run_pipeline(log_path, attempts)
             if proc.returncode != 0:
                 break
@@ -216,7 +260,7 @@ def main() -> int:
             "log_tail": log_tail(log_path),
             **read_feed_summary(),
         }
-        write_status(payload)
+        write_status(payload, run_id)
         return payload["exit_code"]
     except subprocess.TimeoutExpired:
         feed = read_feed()
@@ -232,7 +276,7 @@ def main() -> int:
             "log_tail": log_tail(log_path),
             **read_feed_summary(),
         }
-        write_status(payload)
+        write_status(payload, run_id)
         return 124
     except Exception as exc:  # noqa: BLE001
         try:
@@ -250,7 +294,7 @@ def main() -> int:
             "log_tail": log_tail(log_path),
             **read_feed_summary(),
         }
-        write_status(payload)
+        write_status(payload, run_id)
         return 1
 
 

@@ -20,8 +20,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 RESULT_DIR = ROOT / "results"
-SNAPSHOT_LOG = RESULT_DIR / "signal_snapshots.jsonl"
-OUTCOME_LATEST = RESULT_DIR / "signal_outcomes_latest.json"
+TARGET_MODEL_VERSION = "observed_resistance_v2"
+SNAPSHOT_LOG = RESULT_DIR / f"signal_snapshots_{TARGET_MODEL_VERSION}.jsonl"
+OUTCOME_LATEST = RESULT_DIR / f"signal_outcomes_{TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS = RESULT_DIR / "pattern_stats.json"
 
 SUCCESS_LABELS = {"target1_hit", "target2_hit"}
@@ -229,14 +230,15 @@ def build_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def run(args: argparse.Namespace) -> int:
     now = datetime.now(timezone.utc)
-    snapshots = load_jsonl(args.snapshots)
+    snapshots = [row for row in load_jsonl(args.snapshots) if row.get("target_model_version") == TARGET_MODEL_VERSION]
     latest_payload = json.loads(args.outcomes_latest.read_text()) if args.outcomes_latest.exists() else {"outcomes": []}
-    latest_outcomes = latest_payload.get("outcomes", [])
+    latest_outcomes = [row for row in latest_payload.get("outcomes", []) if row.get("target_model_version") == TARGET_MODEL_VERSION]
     raw_rows = outcome_join(snapshots, latest_outcomes)
     rows = dedupe_signal_observations(raw_rows)
     stats = build_stats(rows)
     payload = {
         "generated_at": now.isoformat(),
+        "target_model_version": TARGET_MODEL_VERSION,
         "source": {
             "snapshots": str(args.snapshots),
             "outcomes_latest": str(args.outcomes_latest),
