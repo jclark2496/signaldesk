@@ -693,23 +693,27 @@ class OperatorReadmeContractTests(unittest.TestCase):
             regex(r"local.*review|review.*local|not.*approved|not.*vps|no.*remote", re.IGNORECASE),
         )
 
-    def test_production_target_ubuntu_2404_python312(self):
-        """README specifies production target as Ubuntu 24.04 / Python 3.12 on VPS2."""
-        self.assertIn("Ubuntu 24.04", self.readme)
-        self.assertIn("Python 3.12", self.readme)
+    def test_production_target_matches_read_only_vps2_preflight(self):
+        """README records the observed VPS2 OS and split Python runtimes."""
+        self.assertIn("Ubuntu 26.04", self.readme)
+        self.assertIn("Python 3.14", self.readme)
+        self.assertIn("managed Python 3.13", self.readme)
         self.assertIn("VPS2", self.readme)
 
-    def test_no_remote_install_claim(self):
-        """README must explicitly disclaim real VPS verification, not claim it."""
-        # The correct statement is a denial: "no remote install and no real
-        # VPS verification".  Assert that this explicit negative is present.
+    def test_read_only_preflight_does_not_claim_remote_install(self):
+        """README distinguishes the completed probe from install verification."""
         self.assertRegex(
             self.readme,
-            regex(r"no\s+remote\s+install\s+and\s+no\s+real\s+VPS\s+verification", re.IGNORECASE),
+            regex(r"read-only\s+VPS2\s+preflight", re.IGNORECASE),
         )
-        # And that it does NOT claim the package was verified on a real VPS.
-        self.assertNotRegex(self.readme, regex(r"verified\s+on\s+(the\s+)?VPS", re.IGNORECASE))
-        self.assertNotRegex(self.readme, regex(r"tested\s+on\s+(the\s+)?VPS", re.IGNORECASE))
+        self.assertRegex(
+            self.readme,
+            regex(r"no\s+remote\s+install|has\s+not\s+been\s+installed", re.IGNORECASE),
+        )
+        self.assertRegex(
+            self.readme,
+            regex(r"staged\s+Hermes.*not.*verified|not.*verified.*staged\s+Hermes", re.IGNORECASE),
+        )
 
     def test_vps_isolation_package_section_present(self):
         self.assertIn("VPS isolation package", self.readme)
@@ -840,6 +844,38 @@ class InstallerBehaviorTests(unittest.TestCase):
                 f'verify_zero_cli_toolsets {str(fake)!r} {raw!r}\n'
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_staged_python_runtime_accepts_python313(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fake = Path(raw) / "fake-python"
+            fake.write_text("#!/bin/sh\nprintf '3.13.7|0.19.1\\n'\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            result = self.run_sourced(
+                f'verify_staged_python_runtime {str(fake)!r} 0.19.1\n'
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_staged_python_runtime_rejects_system_python314(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fake = Path(raw) / "fake-python"
+            fake.write_text("#!/bin/sh\nprintf '3.14.4|0.19.1\\n'\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            result = self.run_sourced(
+                f'verify_staged_python_runtime {str(fake)!r} 0.19.1\n'
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires python >=3.11,<3.14", result.stderr.lower())
+
+    def test_staged_python_runtime_rejects_wrong_hermes_package(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fake = Path(raw) / "fake-python"
+            fake.write_text("#!/bin/sh\nprintf '3.13.7|0.20.0\\n'\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            result = self.run_sourced(
+                f'verify_staged_python_runtime {str(fake)!r} 0.19.1\n'
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unexpected hermes package version", result.stderr.lower())
 
     def test_installer_uses_real_hermes_toolset_resolver(self):
         text = INSTALLER.read_text()

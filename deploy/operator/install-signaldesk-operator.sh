@@ -426,11 +426,46 @@ remove_intended_read_acl() {
 }
 
 # ---------------------------------------------------------------------------
+# Verify that the staged interpreter is compatible with the pinned Hermes
+# release and actually owns that exact installed package.  VPS2's system
+# Python is 3.14, while Hermes 0.19.1 declares Python >=3.11,<3.14, so the
+# staged runtime must remain separate from /usr/bin/python3.
+# ---------------------------------------------------------------------------
+verify_staged_python_runtime() {
+  local hermes_python="$1" expected_version="$2"
+  [ -x "$hermes_python" ] \
+    || die "SIGNALDESK_STAGE_HERMES_PYTHON not found or not executable: $hermes_python"
+
+  local runtime_info python_version package_version
+  runtime_info=$("$hermes_python" -c '
+import sys
+from importlib.metadata import version
+package_version = version("hermes-agent")
+print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}|{package_version}")
+' 2>&1) || die "failed to inspect staged Hermes Python/package: $runtime_info"
+  [[ "$runtime_info" == *"|"* ]] \
+    || die "unexpected staged Hermes Python inspection output: $runtime_info"
+  python_version="${runtime_info%%|*}"
+  package_version="${runtime_info#*|}"
+
+  case "$python_version" in
+    3.11.*|3.12.*|3.13.*) ;;
+    *) die "Hermes 0.19.1 requires Python >=3.11,<3.14; staged interpreter reported $python_version" ;;
+  esac
+  [ "$package_version" = "$expected_version" ] \
+    || die "unexpected Hermes package version in staged Python: $package_version (expected $expected_version)"
+  say "staged Hermes runtime: Python $python_version, hermes-agent $package_version"
+}
+
+# ---------------------------------------------------------------------------
 # Verify a staged Hermes binary, its home, and its config.
 # Returns 0 on success, dies on failure.
 # ---------------------------------------------------------------------------
 verify_staged_hermes() {
   local hermes_bin="$1" hermes_home="$2" hermes_python="$3"
+  local expected_version="${SIGNALDESK_EXPECTED_HERMES_VERSION:-0.19.1}"
+
+  verify_staged_python_runtime "$hermes_python" "$expected_version"
 
   [ -x "$hermes_bin" ] || die "staged Hermes binary not found or not executable: $hermes_bin"
   [ "$(realpath "$hermes_bin")" = "/usr/local/bin/hermes" ] \
@@ -439,7 +474,6 @@ verify_staged_hermes() {
 
   local version
   version="$("$hermes_bin" --version 2>/dev/null)" || die "'$hermes_bin --version' failed."
-  local expected_version="${SIGNALDESK_EXPECTED_HERMES_VERSION:-0.19.1}"
   local version_line="${version%%$'\n'*}"
   { [ "$version_line" = "Hermes Agent v$expected_version" ] || \
     [[ "$version_line" == "Hermes Agent v$expected_version "* ]]; } \
