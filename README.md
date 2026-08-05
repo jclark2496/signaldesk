@@ -105,6 +105,7 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 │   ├── test_score_component_scales.py
 │   ├── test_smart_money_resilience.py
 │   ├── test_team_ideas_pipeline.py
+│   ├── test_roster_review_pipeline.py
 │   ├── test_risk_reward_integrity.py
 │   ├── test_web_command_header.py
 │   ├── test_web_data_provenance.py
@@ -112,6 +113,7 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 ├── universe_scan.py                # candidate scan and raw market context
 ├── generate_signals.py             # scoring, decisions, quality gates, final feed
 ├── desk_roster.json                # durable Core membership and On Deck capacity
+├── roster_review.py                 # locked observation ledger + read-only swap review
 ├── update_13f_context.py           # SEC institutional context
 ├── update_smart_money_context.py   # insider and public-disclosure context
 ├── update_signal_outcomes.py       # snapshot outcome evaluation
@@ -180,16 +182,20 @@ The default is intentionally **local-only**. It:
 3. updates cached SEC 13F context
 4. updates insider/public-disclosure context
 5. generates and validates `signals.json`
-6. appends research snapshots and refreshes outcome statistics
-7. embeds the current feed and pattern statistics into `web/index.html`
+6. appends research snapshots, one locked 15+5 roster observation, and a read-only roster review
+7. refreshes outcome statistics and embeds the current feed and pattern statistics into `web/index.html`
 
 The command makes real network requests and may take several minutes. Do not add `--deploy` unless a production release was explicitly approved.
 
-`--limit N` overrides the total Core + On Deck target for a diagnostic run. It must be at least the configured Core count. With the default 15-stock roster, `--limit 18` means 15 Core + three On Deck; it no longer means 18 rotating discoveries.
+`--limit N` overrides the total Core + On Deck target for a diagnostic run. It must be at least the configured Core count. With the default 15-stock roster, `--limit 18` means 15 Core + three On Deck; it no longer means 18 rotating discoveries. Non-20 diagnostic runs are deliberately excluded from persistent roster-review history so the 15+5 contract cannot be contaminated.
 
 ### Persistent desk membership
 
 `desk_roster.json` is configuration, not generated output. Refreshes never rewrite it. Core stocks remain covered when their recommendation changes to Wait or Avoid; only their rank and current setup classification change. On Deck is the rotating discovery lane. Team Ideas are appended without consuming either lane's capacity.
+
+Each successful default refresh with complete 15+5 coverage appends one run to `results/roster_observations_v1.jsonl`, with exactly 15 Core and five On Deck observations. `results/roster_observations_v1_latest.json` mirrors the newest run, while `results/roster_review_latest.json` contains the current read-only review. If transient data failure leaves Core or On Deck coverage incomplete, the refresh continues but skips both roster recording and review generation, preserving the previous complete review. The reviewer requires at least five distinct session dates and three On Deck appearances before it can return `review_swap`; otherwise it returns `insufficient_evidence` or `keep_current_roster`. Ledger reads and writes share one cross-process lock. The reviewer has no apply command and never writes `desk_roster.json`, starts a refresh, or deploys.
+
+Complete reviews are published to the generated `web/roster_review.json` sidecar. The `Roster review` control in the SignalDesk header opens a read-only drawer with evidence progress, candidate/incumbent comparison, rationale, and the projected Core roster when a swap warrants review. Missing or invalid review data produces an unavailable state without blocking market data. Phase 2 has no approve, apply, roster-edit, or deployment control.
 
 ### 3. Use an isolated Team Ideas store locally
 

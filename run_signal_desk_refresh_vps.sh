@@ -19,6 +19,9 @@ SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
 SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
 SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
+ROSTER_OBSERVATIONS="$RESULT_DIR/roster_observations_v1.jsonl"
+ROSTER_OBSERVATION_LATEST="$RESULT_DIR/roster_observations_v1_latest.json"
+ROSTER_REVIEW_LATEST="$RESULT_DIR/roster_review_latest.json"
 
 mkdir -p "$RUN_DIR" "$RESULT_DIR" "$SIGNAL_13F_CACHE"
 exec > >(tee "$LOG_COPY") 2>&1
@@ -26,7 +29,7 @@ exec > >(tee "$LOG_COPY") 2>&1
 printf '[%s] Signal Desk VPS refresh starting\n' "$TS"
 printf 'Root: %s\nWeb: %s\nLimit: %s\n' "$ROOT" "$WEB_DIR" "$LIMIT"
 
-python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/update_signal_outcomes.py" "$ROOT/update_pattern_stats.py" "$ROOT/embed_signaldesk_data.py"
+python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/update_signal_outcomes.py" "$ROOT/update_pattern_stats.py" "$ROOT/embed_signaldesk_data.py"
 "$ROOT/universe_scan.py" --out "$CANDIDATES" --snapshot "$ROOT/scanner_snapshot.json" --limit "$LIMIT" --team-ideas "$ROOT/team_ideas.json"
 "$ROOT/update_13f_context.py" --seed "$CANDIDATES" --out "$ROOT/institutional_13f_context.json"
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
@@ -240,6 +243,21 @@ snapshot_latest_path.write_text(json.dumps({"generated_at": feed.get("generated_
 print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "snapshot_log": str(snapshot_log_path)}, indent=2))
 PY
 
+if [[ "$LIMIT" == "20" ]]; then
+  if python3 "$ROOT/roster_review.py" record --feed "$GENERATED_FEED" --ledger "$ROSTER_OBSERVATIONS" --run-id "$TS" --latest "$ROSTER_OBSERVATION_LATEST"; then
+    python3 "$ROOT/roster_review.py" review --ledger "$ROSTER_OBSERVATIONS" --roster "$ROOT/desk_roster.json" --out "$ROSTER_REVIEW_LATEST"
+  else
+    roster_status=$?
+    if [[ "$roster_status" == "3" ]]; then
+      printf 'Skipping persistent roster review because this refresh lacks complete 15+5 coverage\n' >&2
+    else
+      exit "$roster_status"
+    fi
+  fi
+else
+  printf 'Skipping persistent roster observation for diagnostic limit %s\n' "$LIMIT"
+fi
+
 printf 'Updating Signal Desk outcome ledger\n'
 if ! "$ROOT/update_signal_outcomes.py"; then
   echo "WARNING: outcome updater failed; continuing because feed validation already passed" >&2
@@ -259,7 +277,10 @@ install -m 0644 "$GENERATED_FEED" "$WEB_DIR/signals.json"
 if [[ -f "$PATTERN_STATS" ]]; then
   install -m 0644 "$PATTERN_STATS" "$WEB_DIR/pattern_stats.json"
 fi
-chown www-data:www-data "$WEB_DIR/signals.json" "$WEB_DIR/pattern_stats.json" 2>/dev/null || true
+if [[ -f "$ROSTER_REVIEW_LATEST" ]]; then
+  install -m 0644 "$ROSTER_REVIEW_LATEST" "$WEB_DIR/roster_review.json"
+fi
+chown www-data:www-data "$WEB_DIR/signals.json" "$WEB_DIR/pattern_stats.json" "$WEB_DIR/roster_review.json" 2>/dev/null || true
 
 python3 - "$WEB_DIR" <<'PY'
 import json, re, sys
@@ -268,6 +289,7 @@ base=Path(sys.argv[1])
 html=(base/'index.html').read_text()
 feed=json.loads((base/'signals.json').read_text())
 stats=json.loads((base/'pattern_stats.json').read_text()) if (base/'pattern_stats.json').exists() else {}
+review=json.loads((base/'roster_review.json').read_text()) if (base/'roster_review.json').exists() else {}
 ui_version_match=re.search(r'const UI_VERSION\s*=\s*["\']([^"\']+)', html)
 print(json.dumps({
   "deployed": True,
@@ -286,6 +308,7 @@ print(json.dumps({
   "candidate_count": len(feed.get("data", {})),
   "chart_series_records": sum(1 for d in feed.get("data", {}).values() if d.get("intraday", {}).get("series")),
   "pattern_stats": {"exists": bool(stats), "sample": stats.get("overall", {}).get("sample_size"), "completed": stats.get("overall", {}).get("completed_sample_size"), "status": stats.get("overall", {}).get("status")},
+  "roster_review": {"exists": bool(review), "recommendation": review.get("recommendation"), "proposal_id": review.get("proposal_id"), "distinct_sessions": review.get("history", {}).get("distinct_sessions")},
 }, indent=2))
 PY
 

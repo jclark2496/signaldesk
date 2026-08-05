@@ -6,6 +6,7 @@ WEB_DIR="$ROOT/web"
 UI_HTML="$WEB_DIR/index.html"
 LOCAL_FEED="$WEB_DIR/signals.json"
 LOCAL_PATTERN_STATS="$WEB_DIR/pattern_stats.json"
+LOCAL_ROSTER_REVIEW="$WEB_DIR/roster_review.json"
 CANDIDATES="$ROOT/candidate_universe.json"
 RUN_DIR="$ROOT/runs"
 RESULT_DIR="$ROOT/results"
@@ -19,6 +20,9 @@ SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
 SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
 SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
+ROSTER_OBSERVATIONS="$RESULT_DIR/roster_observations_v1.jsonl"
+ROSTER_OBSERVATION_LATEST="$RESULT_DIR/roster_observations_v1_latest.json"
+ROSTER_REVIEW_LATEST="$RESULT_DIR/roster_review_latest.json"
 DEPLOY=0
 LIMIT=20
 VPS_HOST="deploy-user@your-server"
@@ -77,7 +81,7 @@ printf '[%s] Signal Desk refresh starting\n' "$TS"
 printf 'Mode: %s\n' "$([[ "$DEPLOY" == "1" ]] && echo deploy || echo local-only)"
 printf 'Limit: %s\n' "$LIMIT"
 
-python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/embed_signaldesk_data.py" "$ROOT/verify_signaldesk_deploy.py"
+python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/embed_signaldesk_data.py" "$ROOT/verify_signaldesk_deploy.py"
 
 "$ROOT/universe_scan.py" --limit "$LIMIT" --team-ideas "$ROOT/team_ideas.json"
 "$ROOT/update_13f_context.py" --seed "$CANDIDATES" --out "$ROOT/institutional_13f_context.json"
@@ -373,6 +377,22 @@ snapshot_latest_path.write_text(json.dumps({"generated_at": feed.get("generated_
 print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "snapshot_log": str(snapshot_log_path), "snapshot_run": str(snapshot_run_path)}, indent=2))
 PY
 
+if [[ "$LIMIT" == "20" ]]; then
+  if python3 "$ROOT/roster_review.py" record --feed "$LOCAL_FEED" --ledger "$ROSTER_OBSERVATIONS" --run-id "$TS" --latest "$ROSTER_OBSERVATION_LATEST"; then
+    python3 "$ROOT/roster_review.py" review --ledger "$ROSTER_OBSERVATIONS" --roster "$ROOT/desk_roster.json" --out "$ROSTER_REVIEW_LATEST"
+    cp "$ROSTER_REVIEW_LATEST" "$LOCAL_ROSTER_REVIEW"
+  else
+    roster_status=$?
+    if [[ "$roster_status" == "3" ]]; then
+      printf 'Skipping persistent roster review because this refresh lacks complete 15+5 coverage\n' >&2
+    else
+      exit "$roster_status"
+    fi
+  fi
+else
+  printf 'Skipping persistent roster observation for diagnostic limit %s\n' "$LIMIT"
+fi
+
 echo "Updating Signal Desk outcome ledger"
 if ! "$ROOT/update_signal_outcomes.py"; then
   echo "WARNING: outcome updater failed; continuing because feed validation already passed" >&2
@@ -399,7 +419,10 @@ if [[ "$DEPLOY" == "1" ]]; then
   if [[ -f "$PATTERN_STATS" ]]; then
     scp "$PATTERN_STATS" "$VPS_HOST:$VPS_DIR/pattern_stats.json"
   fi
-  ssh "$VPS_HOST" "chown www-data:www-data '$VPS_DIR/index.html' '$VPS_DIR/signals.json' '$VPS_DIR/pattern_stats.json' 2>/dev/null || true"
+  if [[ -f "$LOCAL_ROSTER_REVIEW" ]]; then
+    scp "$LOCAL_ROSTER_REVIEW" "$VPS_HOST:$VPS_DIR/roster_review.json"
+  fi
+  ssh "$VPS_HOST" "chown www-data:www-data '$VPS_DIR/index.html' '$VPS_DIR/signals.json' '$VPS_DIR/pattern_stats.json' '$VPS_DIR/roster_review.json' 2>/dev/null || true"
   REMOTE_VERIFY="/tmp/signaldesk-verify-${TS}.py"
   scp "$ROOT/verify_signaldesk_deploy.py" "$VPS_HOST:$REMOTE_VERIFY"
   ssh "$VPS_HOST" "python3 '$REMOTE_VERIFY' '$VPS_DIR'; status=\$?; rm -f '$REMOTE_VERIFY'; exit \$status"

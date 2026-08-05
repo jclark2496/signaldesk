@@ -17,6 +17,8 @@ def main() -> int:
     feed = json.loads((base / "signals.json").read_text())
     stats_path = base / "pattern_stats.json"
     stats = json.loads(stats_path.read_text()) if stats_path.exists() else {}
+    review_path = base / "roster_review.json"
+    review = json.loads(review_path.read_text()) if review_path.exists() else {}
     match = re.search(r"const UI_VERSION\s*=\s*[\"']([^\"']+)", html)
     data = feed.get("data", {})
     summary = {
@@ -31,6 +33,7 @@ def main() -> int:
         "html_pattern_ui": "historyHtml" in html and "Nothing has closed yet" in html,
         "html_shared_team_ideas": all(marker in html for marker in ["TEAM_IDEA_API", "loadTeamIdeas", "submitTeamIdea", "scheduleTeamIdeaPoll"]),
         "html_persistent_roster": all(marker in html for marker in ['data-list="core"', 'data-list="on_deck"', "deskLaneBadge", "Core coverage incomplete"]),
+        "html_roster_review": all(marker in html for marker in ["rosterReviewDialog", "loadRosterReview", "rosterComparisonHtml", "Read-only proposal"]),
         "version": feed.get("version"),
         "source_has_chart_series": "intraday-chart-series-v1" in str(feed.get("source", "")),
         "has_desk_note": bool(feed.get("desk_note")),
@@ -51,11 +54,17 @@ def main() -> int:
             "completed": stats.get("overall", {}).get("completed_sample_size"),
             "status": stats.get("overall", {}).get("status"),
         },
+        "roster_review": {
+            "exists": bool(review),
+            "recommendation": review.get("recommendation"),
+            "proposal_id": review.get("proposal_id"),
+            "distinct_sessions": review.get("history", {}).get("distinct_sessions"),
+        },
     }
     print(json.dumps(summary, indent=2))
     required_true = [
         "html_workspace_ui", "html_tabbed_ui", "html_decision_ui", "html_chart_ui",
-        "html_smart_ui", "html_tape_ui", "html_pattern_ui", "html_shared_team_ideas", "html_persistent_roster",
+        "html_smart_ui", "html_tape_ui", "html_pattern_ui", "html_shared_team_ideas", "html_persistent_roster", "html_roster_review",
         "source_has_chart_series", "has_desk_note",
     ]
     roster = feed.get("desk_roster") or {}
@@ -68,7 +77,15 @@ def main() -> int:
         and summary["core_records"] == len(analyzed_core) == len(core) - len(missing_core)
         and summary["on_deck_records"] <= int(roster.get("on_deck_limit") or 0)
     )
-    return 0 if summary["html_ui_version"] and all(summary[key] for key in required_true) and data and roster_valid else 1
+    review_core = (review.get("current_roster") or {}).get("core") or []
+    review_valid = (
+        review.get("schema_version") == 1
+        and review.get("recommendation") in {"insufficient_evidence", "keep_current_roster", "review_swap"}
+        and isinstance(review.get("proposal_id"), str)
+        and len(review_core) == 15
+        and len(set(review_core)) == 15
+    )
+    return 0 if summary["html_ui_version"] and all(summary[key] for key in required_true) and data and roster_valid and review_valid else 1
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ universe_scan_snapshot.json
 pattern_stats.json
 web/signals.json
 web/pattern_stats.json
+web/roster_review.json
 runs/
 results/
 
