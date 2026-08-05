@@ -1,0 +1,41 @@
+# Copy this file to a private, dedicated HERMES_HOME as config.yaml.
+# Do not put credentials or generated Hermes state in this repository.
+
+_config_version: 33
+
+model:
+  provider: openai-codex
+  default: gpt-5.5
+
+# Explicit allowlist, in order. Each route is used only when separately
+# authenticated in the isolated profile environment.
+fallback_providers:
+  - provider: gemini
+    model: gemini-3.1-pro-preview
+  - provider: qwen-oauth
+    model: qwen3-coder-plus
+
+agent:
+  max_turns: 1
+  # Current Hermes also recovers this non-configurable lifecycle lane after
+  # resolving an empty CLI list; the final denylist removes it.
+  disabled_toolsets:
+    - kanban
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+# The adapter accepts exactly one JSON object on stdout. Suppress CLI reasoning
+# panels and token streaming so presentation text cannot contaminate stdout.
+display:
+  show_reasoning: false
+  streaming: false
+
+# An explicit empty CLI list resolves to zero tool definitions. Omitting this
+# section would silently restore the broad hermes-cli default.
+platform_toolsets:
+  cli: []
+
+# No MCP servers or integration credentials belong in this profile.
+mcp_servers: {}

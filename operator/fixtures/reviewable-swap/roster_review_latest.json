@@ -1,0 +1,74 @@
+{
+  "candidate": {
+    "eligible": true,
+    "review_priority": 88.0,
+    "ticker": "O00"
+  },
+  "comparison": {
+    "candidate_priority": 88.0,
+    "incumbent_priority": 70.0,
+    "priority_advantage": 18.0,
+    "review_threshold": 8.0
+  },
+  "current_roster": {
+    "core": [
+      "C00",
+      "C01",
+      "C02",
+      "C03",
+      "C04",
+      "C05",
+      "C06",
+      "C07",
+      "C08",
+      "C09",
+      "C10",
+      "C11",
+      "C12",
+      "C13",
+      "C14"
+    ],
+    "on_deck_limit": 5,
+    "version": 1
+  },
+  "generated_at": "2026-08-03T17:05:00+00:00",
+  "history": {
+    "distinct_sessions": 5,
+    "first_session": "2026-07-28",
+    "last_session": "2026-08-03",
+    "minimum_distinct_sessions": 5,
+    "minimum_on_deck_appearances": 3,
+    "run_count": 5
+  },
+  "incumbent": {
+    "eligible": true,
+    "review_priority": 70.0,
+    "ticker": "C00"
+  },
+  "projected_core": [
+    "O00",
+    "C01",
+    "C02",
+    "C03",
+    "C04",
+    "C05",
+    "C06",
+    "C07",
+    "C08",
+    "C09",
+    "C10",
+    "C11",
+    "C12",
+    "C13",
+    "C14"
+  ],
+  "proposal_id": "roster-0123456789abcdef",
+  "rationale": [
+    "Synthetic deterministic review fixture."
+  ],
+  "recommendation": "review_swap",
+  "schema_version": 1,
+  "source_last_run_id": "fixture-reviewable-current",
+  "status": "pending_approval",
+  "synthetic_fixture": true
+}

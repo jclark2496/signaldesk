@@ -1,0 +1,47 @@
+{
+  "cases": [
+    {
+      "directory": "baseline",
+      "expected_comparison": "baseline",
+      "expected_quality": "degraded",
+      "name": "baseline",
+      "observations": "roster_observations_v2.jsonl",
+      "review": "missing-review.json",
+      "review_available": false
+    },
+    {
+      "directory": "healthy-two-session",
+      "expected_comparison": "available",
+      "expected_quality": "healthy",
+      "name": "healthy-two-session",
+      "observations": "roster_observations_v2.jsonl",
+      "review": "roster_review_latest.json",
+      "review_available": true
+    },
+    {
+      "directory": "degraded-data",
+      "expected_comparison": "available",
+      "expected_quality": "degraded",
+      "name": "degraded-data",
+      "observations": "roster_observations_v2.jsonl",
+      "review": "roster_review_latest.json",
+      "review_available": true
+    },
+    {
+      "directory": "reviewable-swap",
+      "expected_comparison": "available",
+      "expected_quality": "healthy",
+      "name": "reviewable-swap",
+      "observations": "roster_observations_v2.jsonl",
+      "review": "roster_review_latest.json",
+      "review_available": true
+    }
+  ],
+  "common": {
+    "feed": "common/signals.json",
+    "pattern_stats": "common/pattern_stats.json"
+  },
+  "generated_at": "2026-08-03T18:00:00+00:00",
+  "schema_version": 1,
+  "synthetic_fixture": true
+}
