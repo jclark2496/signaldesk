@@ -96,7 +96,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[10])
-from target_integrity import validate_observed_target
+from target_integrity import classify_observed_target
 
 feed_path = Path(sys.argv[1])
 html_path = Path(sys.argv[2])
@@ -302,6 +302,7 @@ if errors:
     sys.exit(1)
 
 records = []
+skipped_no_target = []
 for ticker, d in sorted(data.items()):
     plan = d.get("plan", {})
     chart = d.get("chart", {})
@@ -364,8 +365,11 @@ for ticker, d in sorted(data.items()):
         "setup": d.get("setup"),
         "why": d.get("why"),
     }
-    target_valid, target_reason, _ = validate_observed_target(record)
-    if not target_valid:
+    target_status, target_reason, _ = classify_observed_target(record)
+    if target_status == "unavailable":
+        skipped_no_target.append({"ticker": ticker, "reason": target_reason})
+        continue
+    if target_status != "valid":
         raise SystemExit(f"{ticker}: refusing invalid v2 snapshot: {target_reason}")
     records.append(record)
 
@@ -374,7 +378,7 @@ with snapshot_log_path.open("a") as f:
         f.write(json.dumps(record, sort_keys=True) + "\n")
 snapshot_run_path.write_text(json.dumps({"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "records": records}, indent=2) + "\n")
 snapshot_latest_path.write_text(json.dumps({"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "records": records}, indent=2) + "\n")
-print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "snapshot_log": str(snapshot_log_path), "snapshot_run": str(snapshot_run_path)}, indent=2))
+print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "snapshot_log": str(snapshot_log_path), "snapshot_run": str(snapshot_run_path)}, indent=2))
 PY
 
 if [[ "$LIMIT" == "20" ]]; then

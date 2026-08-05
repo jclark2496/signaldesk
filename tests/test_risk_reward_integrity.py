@@ -32,6 +32,7 @@ class RiskRewardIntegrityTests(unittest.TestCase):
         cls.scan = load_module("risk_reward_universe_scan", ROOT / "universe_scan.py")
         cls.signals = load_module("risk_reward_generate_signals", ROOT / "generate_signals.py")
         cls.outcomes = load_module("risk_reward_outcomes", ROOT / "update_signal_outcomes.py")
+        cls.integrity = load_module("risk_reward_target_integrity", ROOT / "target_integrity.py")
 
     @staticmethod
     def candidate(**overrides):
@@ -106,6 +107,44 @@ class RiskRewardIntegrityTests(unittest.TestCase):
         self.assertFalse(gate["active_buy_allowed"])
         self.assertEqual(seed["recClass_seed"], "wait")
         self.assertEqual(seed["recLine_seed"], "Wait for better R/R")
+
+    def test_no_target_without_eligible_resistance_is_unavailable_not_invalid(self):
+        status, reason, computed_r = self.integrity.classify_observed_target({
+            "target_model_version": TARGET_MODEL_VERSION,
+            "target1_source": None,
+            "observed_resistance_levels": ["362.00", "363.00"],
+            "entry": "363.65",
+            "stop": "359.06",
+            "target1": None,
+            "r_to_target1": 0.0,
+        })
+
+        self.assertEqual(status, "unavailable")
+        self.assertIn("no observed resistance", reason.lower())
+        self.assertIsNone(computed_r)
+
+    def test_missing_target_with_eligible_resistance_remains_invalid(self):
+        status, reason, _ = self.integrity.classify_observed_target({
+            "target_model_version": TARGET_MODEL_VERSION,
+            "target1_source": None,
+            "observed_resistance_levels": ["362.00", "365.00"],
+            "entry": "363.65",
+            "stop": "359.06",
+            "target1": None,
+            "r_to_target1": 0.0,
+        })
+
+        self.assertEqual(status, "invalid")
+        self.assertIn("exists above entry", reason)
+
+    def test_refresh_scripts_skip_only_unavailable_targets(self):
+        for name in ["run_signal_desk_refresh.sh", "run_signal_desk_refresh_vps.sh"]:
+            script = (ROOT / name).read_text()
+            with self.subTest(name=name):
+                self.assertIn("classify_observed_target", script)
+                self.assertIn('target_status == "unavailable"', script)
+                self.assertIn("skipped_no_target", script)
+                self.assertIn("refusing invalid v2 snapshot", script)
 
     def test_live_price_refresh_recalculates_crossed_resistance(self):
         seed = {
