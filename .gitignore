@@ -43,6 +43,7 @@ pattern_stats.json
 web/signals.json
 web/pattern_stats.json
 web/roster_review.json
+web/operator_brief.json
 runs/
 results/
 

@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import signaldesk_operator as operator
+import publish_signaldesk_operator_brief as publisher
 
 
 CORE = [f"C{i:02d}" for i in range(15)]
@@ -210,6 +211,70 @@ def fake_adapter_command(stdout, *, exit_code=0, delay=0.0):
         "raise SystemExit(int(sys.argv[2]))"
     )
     return [sys.executable, "-c", code, stdout, str(exit_code), str(delay)]
+
+
+class BriefPublisherTests(unittest.TestCase):
+    def write_inputs(self, root: Path, *, status_overrides: dict | None = None):
+        context = build_context()
+        brief = valid_brief(context)
+        status = {
+            "schema_version": 1,
+            "generated_at": "2026-08-03T18:02:00+00:00",
+            "status": "success",
+            "context_id": context["context_id"],
+            "daily_desk_brief": "published",
+            "roster_analysis": "unavailable",
+            "error_code": None,
+        }
+        status.update(status_overrides or {})
+        paths = {
+            "context": root / "operator_context.json",
+            "brief": root / "daily_desk_brief.json",
+            "status": root / "operator_run_status.json",
+        }
+        paths["context"].write_text(json.dumps(context))
+        paths["brief"].write_text(json.dumps(brief))
+        paths["status"].write_text(json.dumps(status))
+        return context, brief, paths
+
+    def test_validated_brief_is_published_as_read_only_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            context, brief, paths = self.write_inputs(root)
+            payload = publisher.build_publication(
+                paths["context"], paths["brief"], paths["status"], "2026-08-03T18:03:00+00:00"
+            )
+            output = root / "operator_brief.json"
+            publisher.write_atomic(output, payload)
+            written = json.loads(output.read_text())
+            self.assertEqual(written["source"], "signaldesk-operator")
+            self.assertEqual(written["context_id"], context["context_id"])
+            self.assertEqual(written["brief"], brief)
+            self.assertEqual(output.stat().st_mode & 0o777, 0o644)
+
+    def test_failed_status_cannot_replace_last_good_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, paths = self.write_inputs(root, status_overrides={"status": "failed"})
+            output = root / "operator_brief.json"
+            output.write_text('{"last_good":true}\n')
+            with self.assertRaisesRegex(ValueError, "not successful"):
+                publisher.build_publication(
+                    paths["context"], paths["brief"], paths["status"], "2026-08-03T18:03:00+00:00"
+                )
+            self.assertEqual(json.loads(output.read_text()), {"last_good": True})
+
+    def test_publisher_refuses_to_create_an_unreviewed_output_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "already exist"):
+                publisher.write_atomic(root / "missing" / "operator_brief.json", {"schema_version": 1})
+            self.assertFalse((root / "missing").exists())
+
+    def test_publisher_requires_the_reviewed_sidecar_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "filename"):
+                publisher.write_atomic(Path(tmp) / "signals.json", {"schema_version": 1})
 
 
 class ContextContractTests(unittest.TestCase):

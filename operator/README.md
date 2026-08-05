@@ -9,6 +9,7 @@ Operator v1 cannot execute trades, alter the Core roster, refresh data, deploy f
 - `AGENTS.md` — project-level output and capability restrictions, loaded because Hermes is launched from this directory.
 - `profile/SOUL.md` — isolated analyst identity template.
 - `profile/config.yaml.example` — no-memory model allowlist with no credentials.
+- `../publish_signaldesk_operator_brief.py` — root-invoked validator/publisher for the read-only web sidecar; it is never called by the operator service.
 - `prompts/` — strict daily and optional proposal-bound roster contracts.
 - `fixtures/` — synthetic, non-sensitive verification inputs.
 
@@ -89,6 +90,21 @@ HERMES_HOME="$PROFILE_ROOT" python3 "$REPO/run_signaldesk_operator.py" \
 
 After provider approval, remove only `--dry-run`. The adapter appends the compact prompt as the value of the final `--query` option, invokes without a shell, accepts one bounded UTF-8 JSON object on stdout, validates it, and atomically preserves only accepted output.
 
+## Publish a validated brief for the read-only UI
+
+The operator service cannot write to the web root. After a successful controlled run, a root operator may separately validate the context, private brief, and success status together, then atomically publish a sanitized sidecar:
+
+```bash
+cd /opt/signal-desk-operator
+./publish_signaldesk_operator_brief.py \
+  --context /var/lib/signal-desk-operator/context/operator_context.json \
+  --brief /var/lib/signal-desk-operator/artifacts/daily_desk_brief.json \
+  --status /var/lib/signal-desk-operator/status/operator_run_status.json \
+  --output /var/www/signal.sandalsrocks.com/operator_brief.json
+```
+
+Publication fails closed unless the private artifact validates against the exact context and the status record reports success. A failed or mismatched run cannot replace the last-good public sidecar. The sidecar is explanatory only and contains no mutation endpoint or credential.
+
 ## Verification
 
 ```bash
@@ -103,6 +119,8 @@ The fixture/adversarial suite covers good JSON, malformed output, embedded sourc
 ## VPS isolation package
 
 `deploy/operator/` contains the reviewed production isolation package (Task 6). A **read-only VPS2 preflight** verified the target as **Ubuntu 26.04 with system Python 3.14**. Hermes Agent 0.19.1 requires Python `>=3.11,<3.14`, so Hermes uses the reviewed installer's separate **managed Python 3.11** runtime while the deterministic operator runner continues to use `/usr/bin/python3`. Installation, credential provisioning, context building, model invocation, and scheduling remain separate approval gates on every target.
+
+After that preflight, the package was staged and installed on VPS2. The isolated Hermes runtime, OAuth profile, manifest, context build, and one manual model-backed oneshot were verified. The service remains manual and disabled, with no timer; future environments still require the same preflight and separate approval gates.
 
 The model adapter validates the full deterministic context locally but sends a bounded model-facing projection containing identity/quality metadata plus `fact_index`. The fact index already contains every scalar and exact source-reference key required by the output contract; omitting the duplicate hierarchical payload keeps the Hermes `--query` argument below Linux's per-argument execution limit. The adapter rejects any resulting query above 120,000 UTF-8 bytes before attempting a model command.
 
@@ -126,4 +144,4 @@ python3 tests/test_signaldesk_operator_deploy.py
 
 ## Production boundary
 
-The package can install the dedicated account, profile, runner, and manual systemd oneshot only through the explicit installer command. It never provisions a credential, schedules itself, publishes UI artifacts, executes trades, mutates the roster, or sends notifications. Context builds, model invocations, credential changes, and any future timer remain separate approval gates.
+The package can install the dedicated account, profile, runner, root-mediated read-only publisher, and manual systemd oneshot only through the explicit installer command. The operator service never provisions a credential, schedules itself, writes to the web root, executes trades, mutates the roster, or sends notifications. Context builds, model invocations, credential changes, read-only sidecar publication, and any future timer remain separate approval gates.

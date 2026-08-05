@@ -277,6 +277,11 @@ class InstallerContractTests(unittest.TestCase):
         self.assertIn("root", self.text.lower())
         self.assertIn("install -m 0644", self.text)
 
+    def test_read_only_brief_publisher_is_installed_and_manifested(self):
+        self.assertIn('OPERATOR_PUBLISHER_SRC="$REPO_DIR/publish_signaldesk_operator_brief.py"', self.text)
+        self.assertIn('install -m 0755 -o root -g root "$OPERATOR_PUBLISHER_SRC"', self.text)
+        self.assertIn('"$OP_RUNNER_DIR/publish_signaldesk_operator_brief.py"', self.text)
+
     def test_profile_policy_files_are_root_owned_not_service_writable(self):
         self.assertIn('install -m 0640 -o root -g "$SERVICE_GROUP"', self.text)
 
@@ -701,12 +706,11 @@ class OperatorReadmeContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.readme = (ROOT / "operator" / "README.md").read_text()
 
-    def test_local_package_under_review(self):
-        """README says the package is under review, not production-ready."""
-        self.assertRegex(
-            self.readme,
-            regex(r"local.*review|review.*local|not.*approved|not.*vps|no.*remote", re.IGNORECASE),
-        )
+    def test_deployed_package_remains_manual_and_unscheduled(self):
+        """README records the verified deploy without implying autonomy."""
+        self.assertRegex(self.readme, regex(r"staged\s+and\s+installed\s+on\s+VPS2", re.IGNORECASE))
+        self.assertRegex(self.readme, regex(r"service\s+remains\s+manual\s+and\s+disabled", re.IGNORECASE))
+        self.assertRegex(self.readme, regex(r"no\s+timer", re.IGNORECASE))
 
     def test_production_target_matches_read_only_vps2_preflight(self):
         """README records the observed VPS2 OS and split Python runtimes."""
@@ -715,20 +719,14 @@ class OperatorReadmeContractTests(unittest.TestCase):
         self.assertIn("managed Python 3.11", self.readme)
         self.assertIn("VPS2", self.readme)
 
-    def test_read_only_preflight_does_not_claim_remote_install(self):
-        """README distinguishes the completed probe from install verification."""
+    def test_read_only_preflight_preceded_verified_staged_install(self):
+        """README distinguishes the initial probe from later deployment."""
         self.assertRegex(
             self.readme,
             regex(r"read-only\s+VPS2\s+preflight", re.IGNORECASE),
         )
-        self.assertRegex(
-            self.readme,
-            regex(r"no\s+remote\s+install|has\s+not\s+been\s+installed", re.IGNORECASE),
-        )
-        self.assertRegex(
-            self.readme,
-            regex(r"staged\s+Hermes.*not.*verified|not.*verified.*staged\s+Hermes", re.IGNORECASE),
-        )
+        self.assertRegex(self.readme, regex(r"After\s+that\s+preflight", re.IGNORECASE))
+        self.assertIn("manual model-backed oneshot", self.readme)
 
     def test_vps_isolation_package_section_present(self):
         self.assertIn("VPS isolation package", self.readme)

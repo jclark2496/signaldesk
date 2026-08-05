@@ -72,6 +72,7 @@ ENV_EXAMPLE_SRC="$SCRIPT_SRC/operator.env.example"
 
 OPERATOR_RUNNER_SRC="$REPO_DIR/run_signaldesk_operator.py"
 OPERATOR_LIB_SRC="$REPO_DIR/signaldesk_operator.py"
+OPERATOR_PUBLISHER_SRC="$REPO_DIR/publish_signaldesk_operator_brief.py"
 PROFILE_CONFIG_SRC="$REPO_DIR/operator/profile/config.yaml.example"
 PROFILE_SOUL_SRC="$REPO_DIR/operator/profile/SOUL.md"
 PROMPTS_SRC="$REPO_DIR/operator/prompts"
@@ -886,6 +887,7 @@ cmd_install() {
   install -d -m 0755 -o root -g root "$OP_RUNNER_DIR/prompts"
   install -m 0755 -o root -g root "$OPERATOR_RUNNER_SRC" "$OP_RUNNER_DIR/run_signaldesk_operator.py"
   install -m 0644 -o root -g root "$OPERATOR_LIB_SRC" "$OP_RUNNER_DIR/signaldesk_operator.py"
+  install -m 0755 -o root -g root "$OPERATOR_PUBLISHER_SRC" "$OP_RUNNER_DIR/publish_signaldesk_operator_brief.py"
   install -m 0644 -o root -g root "$PROMPTS_SRC"/*.md "$OP_RUNNER_DIR/prompts/"
   say "installed root-owned runner/prompts at $OP_RUNNER_DIR"
 
@@ -912,6 +914,7 @@ cmd_install() {
   generate_manifest "$MANIFEST_FILE" \
     "$OP_RUNNER_DIR/run_signaldesk_operator.py" \
     "$OP_RUNNER_DIR/signaldesk_operator.py" \
+    "$OP_RUNNER_DIR/publish_signaldesk_operator_brief.py" \
     "$OP_RUNNER_DIR/prompts/daily_desk_brief.md" \
     "$OP_RUNNER_DIR/prompts/roster_analysis.md" \
     "$SYSTEMD_UNIT" \
