@@ -1097,6 +1097,30 @@ class OperatorFixtureVerificationTests(unittest.TestCase):
                     self.assertLess(len(status_raw), 2048)
                     self.assertNotIn("PRIVATE_RAW_OUTPUT", status_raw)
 
+class RuntimeBoundTests(unittest.TestCase):
+    def test_timeout_env_rejects_nonfinite_values(self):
+        for raw in ("nan", "inf", "-inf"):
+            with self.subTest(raw=raw), mock.patch.dict(
+                os.environ, {"OPERATOR_TIMEOUT_SECONDS": raw}, clear=False
+            ):
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    operator.bounded_env_float(
+                        "OPERATOR_TIMEOUT_SECONDS",
+                        180.0,
+                        minimum=1.0,
+                        maximum=600.0,
+                    )
+
+    def test_model_invocation_rejects_nan_timeout_before_subprocess(self):
+        with self.assertRaises(operator.ModelAdapterError) as raised:
+            operator._invoke_model_command(
+                [sys.executable, "-c", "print('{}')"],
+                "prompt",
+                timeout=float("nan"),
+                max_output_bytes=64_000,
+            )
+        self.assertEqual(raised.exception.code, "invalid_timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

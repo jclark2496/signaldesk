@@ -29,6 +29,50 @@ VALID_BRIEF_CATEGORIES = frozenset({"priority", "change", "blocker", "ignore"})
 
 URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])[-+]?\d+(?:\.\d+)?")
+
+
+def bounded_env_value(
+    name: str,
+    default: float | int,
+    *,
+    minimum: float | int,
+    maximum: float | int,
+    cast: type[float] | type[int],
+) -> float | int:
+    """Read a bounded numeric environment knob, returning ``default`` when unset.
+
+    Raises ValueError with a clear, argparse-friendly message when the value is
+    malformed or outside the inclusive ``[minimum, maximum]`` range, so a bad
+    operator env value fails loudly at parser construction instead of surfacing
+    a raw ``ValueError`` from ``int()``/``float()``.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = cast(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name}: invalid value {raw!r}; expected a number between "
+            f"{minimum} and {maximum}"
+        ) from exc
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name}: value must be finite")
+    if not minimum <= value <= maximum:
+        raise ValueError(
+            f"{name}: value {value} is outside the allowed range {minimum}..{maximum}"
+        )
+    return value
+
+
+def bounded_env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    return int(bounded_env_value(name, default, minimum=minimum, maximum=maximum, cast=int))
+
+
+def bounded_env_float(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    return float(bounded_env_value(name, default, minimum=minimum, maximum=maximum, cast=float))
+
+
 PROHIBITED_ACTION_RE = re.compile(
     r"\b(?:apply|approve|deploy|execute|mutate|publish|send|notify)\b",
     re.IGNORECASE,
@@ -982,6 +1026,8 @@ def _invoke_model_command(
 ) -> dict:
     if not command or len(command) > 32 or any(not isinstance(part, str) or not part for part in command):
         raise ModelAdapterError("invalid_command", "model command is invalid")
+    if not isinstance(timeout, (int, float)) or not math.isfinite(float(timeout)):
+        raise ModelAdapterError("invalid_timeout", "model timeout must be finite")
     if timeout <= 0 or timeout > 600:
         raise ModelAdapterError("invalid_timeout", "model timeout is outside the safety bound")
     if max_output_bytes <= 0 or max_output_bytes > 1_000_000:

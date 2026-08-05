@@ -1,0 +1,102 @@
+[Unit]
+Description=SignalDesk Operator — isolated, manually invoked oneshot
+Documentation=https://github.com/jclark2496/signaldesk
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/signal-desk-operator/context/operator_context.json
+
+[Service]
+Type=oneshot
+
+# Dedicated unprivileged service user; no password, no sudo, no SSH keys.
+User=signaldesk-agent
+Group=signaldesk-agent
+
+# ── Isolated Hermes home ─────────────────────────────────────────────
+# Hermes lives in a dedicated subdirectory directly under the operator
+# home. config.yaml, SOUL.md, auth.json, state.db, and any other generated
+# Hermes state belong directly under HERMES_HOME — never under
+# "$HERMES_HOME/.hermes".  HOME is set to the SAME directory so the model
+# adapter's environment scrub sees one consistent isolated home.
+Environment=HERMES_HOME=/var/lib/signal-desk-operator/hermes
+Environment=HOME=/var/lib/signal-desk-operator/hermes
+
+# Optional root-owned provider environment (0600, no credentials in repo).
+# Carries NO secrets — only process-level, locale-independent knobs.  The
+# '-' prefix makes a missing file non-fatal.  Provider credentials belong
+# ONLY inside the isolated Hermes home.
+EnvironmentFile=-/etc/signal-desk-operator/operator.env
+
+# ── Privilege / filesystem hardening ──────────────────────────────
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+
+# ── Read-only production input; only operator's writable path ──────
+# The ONLY writable subtree is the operator home.  Status and log output
+# live under /var/lib/signal-desk-operator/status/ — there is exactly one
+# ReadWritePaths directive and no /var/log writable path.
+ReadOnlyPaths=/opt/signal-desk-data
+# The Hermes state directory is writable for auth/session state, but the
+# reviewed policy files are over-mounted read-only for the service process.
+ReadOnlyPaths=/var/lib/signal-desk-operator/hermes/config.yaml
+ReadOnlyPaths=/var/lib/signal-desk-operator/hermes/SOUL.md
+ReadWritePaths=/var/lib/signal-desk-operator
+
+# ── Read containment: the model service must not read gateway state, portal
+#    environment, web root, or systemd unit files.  The `-` prefix makes
+#    missing paths non-fatal.
+InaccessiblePaths=-/opt/signal.sandalsrocks.com
+InaccessiblePaths=-/var/www/signal.sandalsrocks.com
+InaccessiblePaths=-/etc/systemd/system
+
+# ── Empty capability set ──────────────────────────────────────────
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# ── Bounded resources ─────────────────────────────────────────────
+MemoryMax=2G
+CPUQuota=100%
+TasksMax=64
+TimeoutStartSec=10min
+TimeoutStopSec=10s
+
+# ── Syscall / address-family: compatible with outbound HTTPS ──────
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# ── Invocation ────────────────────────────────────────────────────
+# The deterministic build-context step must have produced the context
+# file before this service is started.  The adapter appends the active
+# prompt as the value of the final --query option; it does not run a
+# shell or expose the filesystem to the model.  The Hermes executable is
+# referenced by its absolute staged/test-verified path.
+ExecStart=/usr/bin/python3 /opt/signal-desk-operator/run_signaldesk_operator.py \
+    --context /var/lib/signal-desk-operator/context/operator_context.json \
+    --daily-prompt /opt/signal-desk-operator/prompts/daily_desk_brief.md \
+    --roster-prompt /opt/signal-desk-operator/prompts/roster_analysis.md \
+    --artifact-dir /var/lib/signal-desk-operator/artifacts \
+    --status /var/lib/signal-desk-operator/status/operator_run_status.json \
+    -- \
+    /usr/local/bin/hermes chat --quiet --source tool --provider openai-codex --model gpt-5.5 --max-turns 1 --query
+
+[Install]
+# Not installed by default — manually invoked only.  No timer, no
+# WantedBy, no automatic activation on any target.

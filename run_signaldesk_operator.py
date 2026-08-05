@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from signaldesk_operator import ModelAdapterError, run_model_adapter
+from signaldesk_operator import (
+    ModelAdapterError,
+    bounded_env_float,
+    bounded_env_int,
+    run_model_adapter,
+)
 
 
 def utc_now() -> str:
@@ -22,8 +28,16 @@ def argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--status", type=Path, required=True)
     parser.add_argument("--generated-at", default=None)
-    parser.add_argument("--timeout", type=float, default=180.0)
-    parser.add_argument("--max-output-bytes", type=int, default=64_000)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+    )
+    parser.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=None,
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "command",
@@ -34,7 +48,21 @@ def argument_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = argument_parser().parse_args(argv)
+    try:
+        timeout_default = bounded_env_float(
+            "OPERATOR_TIMEOUT_SECONDS", 180.0, minimum=1.0, maximum=600.0
+        )
+        output_default = bounded_env_int(
+            "OPERATOR_MAX_OUTPUT_BYTES", 64_000, minimum=1, maximum=1_000_000
+        )
+    except ValueError as exc:
+        from sys import stderr
+        print(f"signaldesk-operator: configuration error: {exc}", file=stderr)
+        return 2
+
+    parser = argument_parser()
+    parser.set_defaults(timeout=timeout_default, max_output_bytes=output_default)
+    args = parser.parse_args(argv)
     command = list(args.command)
     if command and command[0] == "--":
         command.pop(0)
