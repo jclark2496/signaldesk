@@ -663,7 +663,7 @@ verify_fs_boundaries() {
 
   # The portal env must NOT be readable by the service user.
   if [ -e "$PORTAL_ENV" ]; then
-    if service_user_can_read "$PORTAL_ENV"; then
+    if service_user_can_read "$PORTAL_ENV" 2>/dev/null; then
       die "FAIL: service user can READ portal env $PORTAL_ENV"
     fi
     say "negative read check ok (not readable): $PORTAL_ENV"
@@ -1069,7 +1069,7 @@ cmd_verify_permissions() {
 
   # 4. Verify the portal env is still NOT readable.
   if [ -e "$PORTAL_ENV" ]; then
-    if service_user_can_read "$PORTAL_ENV"; then
+    if service_user_can_read "$PORTAL_ENV" 2>/dev/null; then
       die "FAIL: service user can READ portal env $PORTAL_ENV"
     fi
     say "negative read check ok (not readable): $PORTAL_ENV"
