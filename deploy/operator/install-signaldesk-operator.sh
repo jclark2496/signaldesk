@@ -624,6 +624,11 @@ cmd_check() {
 # ===========================================================================
 # Operating-system permission boundary proof.
 # ===========================================================================
+service_user_can_read() {
+  runuser -u "$SERVICE_USER" -- python3 -c \
+    'import sys; open(sys.argv[1], "rb").close()' "$1"
+}
+
 verify_fs_boundaries() {
   say "proving the service user cannot mutate SignalDesk production state..."
 
@@ -651,14 +656,14 @@ verify_fs_boundaries() {
   # Intended read-only inputs are readable.
   for p in "${INTENDED_READ_INPUTS[@]}"; do
     [ -e "$p" ] || die "FAIL: intended input is absent: $p"
-    runuser -u "$SERVICE_USER" -- test -r "$p" \
+    service_user_can_read "$p" \
       || die "FAIL: service user cannot READ intended input $p"
     say "read check ok: $p"
   done
 
   # The portal env must NOT be readable by the service user.
   if [ -e "$PORTAL_ENV" ]; then
-    if runuser -u "$SERVICE_USER" -- test -r "$PORTAL_ENV"; then
+    if service_user_can_read "$PORTAL_ENV"; then
       die "FAIL: service user can READ portal env $PORTAL_ENV"
     fi
     say "negative read check ok (not readable): $PORTAL_ENV"
@@ -1016,7 +1021,7 @@ cmd_grant_input_acls() {
   # 3. Verify every intended input is now readable.
   for p in "${INTENDED_READ_INPUTS[@]}"; do
     if [ -e "$p" ]; then
-      if runuser -u "$SERVICE_USER" -- test -r "$p"; then
+      if service_user_can_read "$p"; then
         say "read check ok: $p"
       else
         die "FAIL: $p is NOT readable by $SERVICE_USER after ACL grant"
@@ -1052,7 +1057,7 @@ cmd_verify_permissions() {
   #    or unreadable.  NEVER calls setfacl.
   for p in "${INTENDED_READ_INPUTS[@]}"; do
     if [ -e "$p" ]; then
-      if runuser -u "$SERVICE_USER" -- test -r "$p"; then
+      if service_user_can_read "$p"; then
         say "read check ok: $p"
       else
         die "FAIL: $p is NOT readable by $SERVICE_USER (inode ACL may need re-grant via 'grant-input-acls')"
@@ -1064,7 +1069,7 @@ cmd_verify_permissions() {
 
   # 4. Verify the portal env is still NOT readable.
   if [ -e "$PORTAL_ENV" ]; then
-    if runuser -u "$SERVICE_USER" -- test -r "$PORTAL_ENV"; then
+    if service_user_can_read "$PORTAL_ENV"; then
       die "FAIL: service user can READ portal env $PORTAL_ENV"
     fi
     say "negative read check ok (not readable): $PORTAL_ENV"

@@ -323,7 +323,7 @@ class InstallerContractTests(unittest.TestCase):
     # -- intended readability checks --------------------------------------
 
     def test_intended_readability_checks(self):
-        self.assertIn("test -r", self.text)
+        self.assertIn("service_user_can_read", self.text)
         self.assertIn("signals.json", self.text)
         self.assertIn("INTENDED_READ_INPUTS", self.text)
 
@@ -513,6 +513,18 @@ class InstallerContractTests(unittest.TestCase):
         )[0]
         self.assertNotIn("setfacl -m", verify_body)
         self.assertNotIn("apply_intended_read_acl", verify_body)
+
+    def test_readability_probe_opens_files_as_service_user(self):
+        self.assertIn("service_user_can_read", self.text)
+        helper_body = self.text.split("service_user_can_read()", 1)[1].split(
+            "verify_fs_boundaries()", 1
+        )[0]
+        self.assertIn('open(sys.argv[1], "rb").close()', helper_body)
+        verify_body = self.text.split("verify_fs_boundaries()", 1)[1].split(
+            "verify_account()", 1
+        )[0]
+        self.assertNotIn('-- test -r "$p"', verify_body)
+        self.assertNotIn('-- test -r "$PORTAL_ENV"', verify_body)
 
     # -- rollback verb ----------------------------------------------------
 
