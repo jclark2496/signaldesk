@@ -215,7 +215,7 @@ python3 roster_swap.py \
 
 After reviewing that output, repeat the exact command with `--apply`. Apply mode writes append-only `planned` and `applied` audit events around an atomic one-for-one roster replacement. Replaying the same audited change is idempotent. The executor does not refresh data, deploy, make network requests, or expose a web approval action.
 
-Production refresh scheduling is defined in `deploy/systemd/signal-desk-refresh.{service,timer}`. It runs at 4:20 PM New York time Monday through Friday, uses the same refresh lock as the gateway, and never invokes the swap executor.
+Production refresh scheduling is defined in `deploy/systemd/signal-desk-refresh.{service,timer}`. It runs at 4:45 PM New York time Monday through Friday, waits up to 15 minutes for the same refresh lock used by the gateway, and retries failures at 15-minute intervals with a bounded four-start limit. It never invokes the swap executor.
 
 ### 3. Use an isolated Team Ideas store locally
 

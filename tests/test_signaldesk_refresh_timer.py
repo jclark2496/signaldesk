@@ -8,7 +8,7 @@ class RefreshTimerContractTests(unittest.TestCase):
     def test_timer_follows_new_york_market_close_and_is_persistent(self):
         timer = (ROOT / "deploy/systemd/signal-desk-refresh.timer").read_text()
 
-        self.assertIn("OnCalendar=Mon..Fri *-*-* 16:20:00 America/New_York", timer)
+        self.assertIn("OnCalendar=Mon..Fri *-*-* 16:45:00 America/New_York", timer)
         self.assertIn("Persistent=true", timer)
         self.assertIn("Unit=signal-desk-refresh.service", timer)
 
@@ -17,8 +17,12 @@ class RefreshTimerContractTests(unittest.TestCase):
 
         self.assertIn("WorkingDirectory=/opt/signal-desk-data", service)
         self.assertIn("ConditionFileIsExecutable=/opt/signal-desk-data/run_signal_desk_refresh_vps.sh", service)
-        self.assertIn("/usr/bin/flock -n -E 0 /opt/signal.sandalsrocks.com/refresh.lock", service)
+        self.assertIn("/usr/bin/flock -w 900 -E 75 /opt/signal.sandalsrocks.com/refresh.lock", service)
         self.assertIn("/opt/signal-desk-data/run_signal_desk_refresh_vps.sh 20", service)
+        self.assertIn("Restart=on-failure", service)
+        self.assertIn("RestartSec=15min", service)
+        self.assertIn("StartLimitBurst=4", service)
+        self.assertNotIn("flock -n", service)
         self.assertNotIn("roster_swap.py", service)
         self.assertNotIn("desk_roster.json", service)
 
