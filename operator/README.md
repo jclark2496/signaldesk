@@ -102,7 +102,9 @@ The fixture/adversarial suite covers good JSON, malformed output, embedded sourc
 
 ## VPS isolation package
 
-`deploy/operator/` contains the reviewed production isolation package (Task 6). A **read-only VPS2 preflight** verified the real target as **Ubuntu 26.04 with system Python 3.14**. Hermes Agent 0.19.1 requires Python `>=3.11,<3.14`, so Hermes uses the reviewed installer's separate **managed Python 3.11** runtime while the deterministic operator runner continues to use `/usr/bin/python3`. The package has not been installed, and staged Hermes has not been verified on VPS2. Installing the `acl` package, staging the compatible Hermes runtime, creating the `signaldesk-agent` account, provisioning a credential, installing the oneshot service, and running against production data remain separate approval gates.
+`deploy/operator/` contains the reviewed production isolation package (Task 6). A **read-only VPS2 preflight** verified the target as **Ubuntu 26.04 with system Python 3.14**. Hermes Agent 0.19.1 requires Python `>=3.11,<3.14`, so Hermes uses the reviewed installer's separate **managed Python 3.11** runtime while the deterministic operator runner continues to use `/usr/bin/python3`. Installation, credential provisioning, context building, model invocation, and scheduling remain separate approval gates on every target.
+
+The model adapter validates the full deterministic context locally but sends a bounded model-facing projection containing identity/quality metadata plus `fact_index`. The fact index already contains every scalar and exact source-reference key required by the output contract; omitting the duplicate hierarchical payload keeps the Hermes `--query` argument below Linux's per-argument execution limit. The adapter rejects any resulting query above 120,000 UTF-8 bytes before attempting a model command.
 
 Files:
 
@@ -124,4 +126,4 @@ python3 tests/test_signaldesk_operator_deploy.py
 
 ## Production boundary
 
-The completed read-only VPS2 preflight inspected platform capabilities and validated the required production JSON/JSONL inputs without copying or changing them. This package still does not install Hermes, create the service account or profile, provision a credential, install systemd, schedule work, publish UI artifacts, or send notifications. Those remain separate approval gates.
+The package can install the dedicated account, profile, runner, and manual systemd oneshot only through the explicit installer command. It never provisions a credential, schedules itself, publishes UI artifacts, executes trades, mutates the roster, or sends notifications. Context builds, model invocations, credential changes, and any future timer remain separate approval gates.
