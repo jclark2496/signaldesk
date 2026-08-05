@@ -148,6 +148,9 @@ class ServiceFileContractTests(unittest.TestCase):
         """HOME is set to the same isolated directory as HERMES_HOME."""
         self.assertIn("HOME=/var/lib/signal-desk-operator/hermes", self.text)
 
+    def test_working_directory_loads_reviewed_operator_rules(self):
+        self.assertIn("WorkingDirectory=/opt/signal-desk-operator", self.text)
+
     def test_optional_env_file(self):
         self.assertIn("EnvironmentFile=-/etc/signal-desk-operator/operator.env", self.text)
 

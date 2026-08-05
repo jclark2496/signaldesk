@@ -20,6 +20,7 @@ Group=signaldesk-agent
 # adapter's environment scrub sees one consistent isolated home.
 Environment=HERMES_HOME=/var/lib/signal-desk-operator/hermes
 Environment=HOME=/var/lib/signal-desk-operator/hermes
+WorkingDirectory=/opt/signal-desk-operator
 
 # Optional root-owned provider environment (0600, no credentials in repo).
 # Carries NO secrets — only process-level, locale-independent knobs.  The
