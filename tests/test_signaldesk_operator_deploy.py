@@ -697,7 +697,7 @@ class OperatorReadmeContractTests(unittest.TestCase):
         """README records the observed VPS2 OS and split Python runtimes."""
         self.assertIn("Ubuntu 26.04", self.readme)
         self.assertIn("Python 3.14", self.readme)
-        self.assertIn("managed Python 3.13", self.readme)
+        self.assertIn("managed Python 3.11", self.readme)
         self.assertIn("VPS2", self.readme)
 
     def test_read_only_preflight_does_not_claim_remote_install(self):

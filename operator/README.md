@@ -102,7 +102,7 @@ The fixture/adversarial suite covers good JSON, malformed output, embedded sourc
 
 ## VPS isolation package
 
-`deploy/operator/` contains the reviewed production isolation package (Task 6). A **read-only VPS2 preflight** verified the real target as **Ubuntu 26.04 with system Python 3.14**. Hermes Agent 0.19.1 requires Python `>=3.11,<3.14`, so Hermes must use a separate **managed Python 3.13** runtime while the deterministic operator runner may continue to use `/usr/bin/python3`. The package has not been installed, and staged Hermes has not been verified on VPS2. Installing the `acl` package, staging the compatible Hermes runtime, creating the `signaldesk-agent` account, provisioning a credential, installing the oneshot service, and running against production data remain separate approval gates.
+`deploy/operator/` contains the reviewed production isolation package (Task 6). A **read-only VPS2 preflight** verified the real target as **Ubuntu 26.04 with system Python 3.14**. Hermes Agent 0.19.1 requires Python `>=3.11,<3.14`, so Hermes uses the reviewed installer's separate **managed Python 3.11** runtime while the deterministic operator runner continues to use `/usr/bin/python3`. The package has not been installed, and staged Hermes has not been verified on VPS2. Installing the `acl` package, staging the compatible Hermes runtime, creating the `signaldesk-agent` account, provisioning a credential, installing the oneshot service, and running against production data remain separate approval gates.
 
 Files:
 
