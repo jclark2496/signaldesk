@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Signal Desk market data after the US market close
+Wants=network-online.target
+After=network-online.target
+ConditionFileIsExecutable=/opt/signal-desk-data/run_signal_desk_refresh_vps.sh
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/signal-desk-data
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/flock -n -E 0 /opt/signal.sandalsrocks.com/refresh.lock /opt/signal-desk-data/run_signal_desk_refresh_vps.sh 20
+TimeoutStartSec=45min

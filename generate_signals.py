@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from target_integrity import validate_observed_target
 from universe_scan import calculate_risk_reward
@@ -339,6 +340,16 @@ def refresh_trade_levels_from_price(seed: dict[str, Any], price: float) -> None:
             seed["main_trap"] = "Do not force a trade when resistance is too close to the entry."
 
 
+def latest_market_session_date(result: dict[str, Any]) -> str | None:
+    timestamps = result.get("timestamp") or []
+    quote = (result.get("indicators", {}).get("quote") or [{}])[0]
+    closes = quote.get("close") or []
+    for timestamp, close in reversed(list(zip(timestamps, closes))):
+        if isinstance(timestamp, (int, float)) and isinstance(close, (int, float)):
+            return datetime.fromtimestamp(timestamp, timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    return None
+
+
 def fetch_yahoo_price_volume(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     """Fetch simple daily price/volume context from Yahoo's public chart endpoint.
 
@@ -385,6 +396,7 @@ def fetch_yahoo_price_volume(ticker: str, timeout: float = 8.0) -> dict[str, Any
         "sma_20": sma_20,
         "above_20d": bool(latest_price and sma_20 and latest_price >= sma_20),
         "change_5d_pct": change_5d_pct,
+        "market_session_date": latest_market_session_date(result),
         "provider": "Yahoo chart endpoint",
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -392,13 +404,14 @@ def fetch_yahoo_price_volume(ticker: str, timeout: float = 8.0) -> dict[str, Any
 
 def enrich_seeds_with_price_volume(seed_feed: dict[str, Any], snapshot_path: Path | None = None) -> dict[str, Any]:
     enriched = deepcopy(seed_feed)
+    candidates = enriched.get("candidates", [])
     snapshot: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "provider": "Yahoo chart endpoint",
         "results": {},
         "errors": {},
     }
-    for seed in enriched.get("candidates", []):
+    for seed in candidates:
         ticker = seed["ticker"].upper()
         try:
             pv = fetch_yahoo_price_volume(ticker)
@@ -416,6 +429,9 @@ def enrich_seeds_with_price_volume(seed_feed: dict[str, Any], snapshot_path: Pat
         except Exception as exc:  # noqa: BLE001 - deliberate fallback for prototype feed.
             snapshot["errors"][ticker] = str(exc)
         time.sleep(0.08)
+    session_dates = {row.get("market_session_date") for row in snapshot["results"].values() if row.get("market_session_date")}
+    complete_session_dates = len(snapshot["results"]) == len(candidates) and all(row.get("market_session_date") for row in snapshot["results"].values())
+    snapshot["market_session_date"] = next(iter(session_dates)) if complete_session_dates and len(session_dates) == 1 else None
     if snapshot_path:
         write_json(snapshot_path, snapshot)
     return enriched

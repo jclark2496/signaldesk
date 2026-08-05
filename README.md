@@ -114,6 +114,7 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 ├── generate_signals.py             # scoring, decisions, quality gates, final feed
 ├── desk_roster.json                # durable Core membership and On Deck capacity
 ├── roster_review.py                 # locked observation ledger + read-only swap review
+├── roster_swap.py                   # deterministic dry-run/apply swap executor
 ├── update_13f_context.py           # SEC institutional context
 ├── update_smart_money_context.py   # insider and public-disclosure context
 ├── update_signal_outcomes.py       # snapshot outcome evaluation
@@ -193,9 +194,28 @@ The command makes real network requests and may take several minutes. Do not add
 
 `desk_roster.json` is configuration, not generated output. Refreshes never rewrite it. Core stocks remain covered when their recommendation changes to Wait or Avoid; only their rank and current setup classification change. On Deck is the rotating discovery lane. Team Ideas are appended without consuming either lane's capacity.
 
-Each successful default refresh with complete 15+5 coverage appends one run to `results/roster_observations_v1.jsonl`, with exactly 15 Core and five On Deck observations. `results/roster_observations_v1_latest.json` mirrors the newest run, while `results/roster_review_latest.json` contains the current read-only review. If transient data failure leaves Core or On Deck coverage incomplete, the refresh continues but skips both roster recording and review generation, preserving the previous complete review. The reviewer requires at least five distinct session dates and three On Deck appearances before it can return `review_swap`; otherwise it returns `insufficient_evidence` or `keep_current_roster`. Ledger reads and writes share one cross-process lock. The reviewer has no apply command and never writes `desk_roster.json`, starts a refresh, or deploys.
+Each successful default refresh with complete 15+5 coverage and a fresh, unanimous Yahoo daily-bar date appends one run to `results/roster_observations_v2.jsonl`, with exactly 15 Core and five On Deck observations. `results/roster_observations_v2_latest.json` mirrors the newest run, while `results/roster_review_latest.json` contains the current read-only review. Version 1 ledgers remain untouched as historical artifacts; v2 uses the actual New York market-session date instead of the refresh timestamp. Weekend, holiday, stale, incomplete, or inconsistent sessions skip roster recording and preserve the previous complete review. The reviewer requires at least five distinct market sessions and three On Deck appearances before it can return `review_swap`; otherwise it returns `insufficient_evidence` or `keep_current_roster`. Ledger reads and writes share one cross-process lock. The reviewer never writes `desk_roster.json`, starts a refresh, or deploys.
 
 Complete reviews are published to the generated `web/roster_review.json` sidecar. The `Roster review` control in the SignalDesk header opens a read-only drawer with evidence progress, candidate/incumbent comparison, rationale, and the projected Core roster when a swap warrants review. Missing or invalid review data produces an unavailable state without blocking market data. Phase 2 has no approve, apply, roster-edit, or deployment control.
+
+### Deterministic roster swaps
+
+`roster_swap.py` is separate from refresh and review generation. It requires the exact proposal ID, promotion ticker, removal ticker, and human approver. The default is a read-only dry-run:
+
+```bash
+python3 roster_swap.py \
+  --proposal results/roster_review_latest.json \
+  --roster desk_roster.json \
+  --audit results/roster_changes_v1.jsonl \
+  --proposal-id roster-... \
+  --candidate TICKER_TO_PROMOTE \
+  --incumbent TICKER_TO_REMOVE \
+  --approved-by jason
+```
+
+After reviewing that output, repeat the exact command with `--apply`. Apply mode writes append-only `planned` and `applied` audit events around an atomic one-for-one roster replacement. Replaying the same audited change is idempotent. The executor does not refresh data, deploy, make network requests, or expose a web approval action.
+
+Production refresh scheduling is defined in `deploy/systemd/signal-desk-refresh.{service,timer}`. It runs at 4:20 PM New York time Monday through Friday, uses the same refresh lock as the gateway, and never invokes the swap executor.
 
 ### 3. Use an isolated Team Ideas store locally
 

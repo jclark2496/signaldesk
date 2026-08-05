@@ -12,11 +12,12 @@ import re
 import sys
 import tempfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
-OBSERVATION_SCHEMA_VERSION = 1
+OBSERVATION_SCHEMA_VERSION = 2
 PROPOSAL_SCHEMA_VERSION = 1
 CORE_SIZE = 15
 ON_DECK_SIZE = 5
@@ -29,6 +30,10 @@ RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 
 
 class IncompleteRosterCoverage(ValueError):
+    pass
+
+
+class StaleMarketSession(IncompleteRosterCoverage):
     pass
 
 
@@ -46,6 +51,18 @@ def parse_iso(value: Any, field: str) -> datetime:
     if parsed.tzinfo is None:
         raise ValueError(f"{field} must include a timezone")
     return parsed
+
+
+def parse_session_date(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise StaleMarketSession(f"{field} market session date is missing")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise StaleMarketSession(f"{field} market session date is invalid") from exc
+    if parsed.isoformat() != value:
+        raise StaleMarketSession(f"{field} market session date is invalid")
+    return value
 
 
 def number(value: Any) -> float | None:
@@ -123,6 +140,7 @@ def validate_observation_run(run: dict[str, Any]) -> None:
         raise ValueError("observation run has invalid run_id")
     parse_iso(run.get("feed_generated_at"), "feed_generated_at")
     parse_iso(run.get("captured_at"), "captured_at")
+    parse_session_date(run.get("market_session_date"), "observation")
     roster = normalized_roster(run.get("roster") or {})
     observations = run.get("observations")
     if not isinstance(observations, list) or len(observations) != CORE_SIZE + ON_DECK_SIZE:
@@ -149,7 +167,7 @@ def build_observation_run(feed: dict[str, Any], run_id: str, captured_at: str | 
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         raise ValueError("run_id contains unsupported characters")
     generated_at = feed.get("generated_at")
-    parse_iso(generated_at, "feed.generated_at")
+    generated = parse_iso(generated_at, "feed.generated_at")
     captured = captured_at or utc_now()
     parse_iso(captured, "captured_at")
     roster = normalized_roster(feed.get("desk_roster") or {})
@@ -168,7 +186,14 @@ def build_observation_run(feed: dict[str, Any], run_id: str, captured_at: str | 
     if len(on_deck_rows) != roster["on_deck_limit"] or set(on_deck_rows) & set(core_rows):
         raise IncompleteRosterCoverage("On Deck coverage does not match the declared limit")
 
-    snapshots = (feed.get("price_volume_snapshot") or {}).get("results") or {}
+    snapshot = feed.get("price_volume_snapshot")
+    if not isinstance(snapshot, dict):
+        raise StaleMarketSession("price snapshot market session is missing")
+    market_session_date = parse_session_date(snapshot.get("market_session_date"), "price snapshot")
+    feed_market_date = generated.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    if market_session_date != feed_market_date:
+        raise StaleMarketSession(f"price snapshot market session {market_session_date} does not match feed date {feed_market_date}")
+    snapshots = snapshot.get("results") or {}
     observations = [
         build_observation(core_rows[ticker], snapshots.get(ticker) or {}, run_id, ticker, "core")
         for ticker in roster["core"]
@@ -182,6 +207,7 @@ def build_observation_run(feed: dict[str, Any], run_id: str, captured_at: str | 
         "schema_version": OBSERVATION_SCHEMA_VERSION,
         "run_id": run_id,
         "feed_generated_at": generated_at,
+        "market_session_date": market_session_date,
         "captured_at": captured,
         "feed_version": feed.get("version"),
         "roster": roster,
@@ -293,15 +319,19 @@ def build_roster_review(runs: list[dict[str, Any]], roster: dict[str, Any], now:
     parse_iso(generated_at, "review.generated_at")
     for run in runs:
         validate_observation_run(run)
-    ordered = sorted(runs, key=lambda item: parse_iso(item["feed_generated_at"], "feed_generated_at"))
-    distinct_sessions = sorted({parse_iso(run["feed_generated_at"], "feed_generated_at").date().isoformat() for run in ordered})
+    ordered = sorted(runs, key=lambda item: (item["market_session_date"], parse_iso(item["feed_generated_at"], "feed_generated_at")))
+    distinct_sessions = sorted({run["market_session_date"] for run in ordered})
     last_run_id = ordered[-1]["run_id"] if ordered else "no-observations"
 
-    grouped: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+    observations_by_session: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     for run in ordered:
-        session = parse_iso(run["feed_generated_at"], "feed_generated_at").date().isoformat()
+        session = run["market_session_date"]
         for observation in run["observations"]:
-            grouped[observation["ticker"]].append((session, observation))
+            observations_by_session[observation["ticker"]][session] = observation
+    grouped = {
+        ticker: sorted(observations.items())
+        for ticker, observations in observations_by_session.items()
+    }
     current_on_deck = {
         observation["ticker"]
         for observation in (ordered[-1]["observations"] if ordered else [])

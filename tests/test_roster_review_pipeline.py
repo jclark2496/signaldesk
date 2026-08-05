@@ -87,7 +87,11 @@ def feed_for(day: int, *, on_deck: list[str] | None = None) -> dict:
             "analyzed_core": CORE,
             "missing_core": [],
         },
-        "price_volume_snapshot": {"generated_at": generated.isoformat(), "results": price_results},
+        "price_volume_snapshot": {
+            "generated_at": generated.isoformat(),
+            "market_session_date": generated.date().isoformat(),
+            "results": price_results,
+        },
         "data": data,
     }
 
@@ -100,8 +104,9 @@ class ObservationContractTests(unittest.TestCase):
     def test_builds_exact_roster_observations_and_excludes_team_ideas(self):
         run = self.review.build_observation_run(feed_for(0), "refresh-001", "2026-08-01T14:31:00+00:00")
 
-        self.assertEqual(run["schema_version"], 1)
+        self.assertEqual(run["schema_version"], 2)
         self.assertEqual(run["run_id"], "refresh-001")
+        self.assertEqual(run["market_session_date"], "2026-08-01")
         self.assertEqual(len(run["observations"]), 20)
         self.assertEqual(sum(row["lane"] == "core" for row in run["observations"]), 15)
         self.assertEqual(sum(row["lane"] == "on_deck" for row in run["observations"]), 5)
@@ -138,6 +143,17 @@ class ObservationContractTests(unittest.TestCase):
         mislabeled["data"]["O00"]["desk_lane"] = "core"
         with self.assertRaisesRegex(ValueError, "On Deck coverage|Core coverage"):
             self.review.build_observation_run(mislabeled, "mislabeled", "2026-08-01T14:31:00+00:00")
+
+    def test_rejects_stale_or_missing_market_session(self):
+        stale = feed_for(2)
+        stale["price_volume_snapshot"]["market_session_date"] = "2026-08-01"
+        with self.assertRaisesRegex(ValueError, "market session"):
+            self.review.build_observation_run(stale, "stale", "2026-08-03T14:31:00+00:00")
+
+        missing = feed_for(2)
+        del missing["price_volume_snapshot"]["market_session_date"]
+        with self.assertRaisesRegex(ValueError, "market session"):
+            self.review.build_observation_run(missing, "missing-session", "2026-08-03T14:31:00+00:00")
 
     def test_append_is_locked_and_idempotent_by_run_id(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -278,6 +294,31 @@ class ProposalContractTests(unittest.TestCase):
         self.assertIsNone(proposal["candidate"])
         self.assertIsNone(proposal["incumbent"])
         self.review.validate_proposal(proposal, CORE)
+
+    def test_distinct_sessions_come_from_market_session_date(self):
+        first = self.review.build_observation_run(feed_for(0), "refresh-a", "2026-08-01T14:31:00+00:00")
+        second_feed = feed_for(0)
+        second_feed["generated_at"] = "2026-08-01T20:30:00+00:00"
+        second = self.review.build_observation_run(second_feed, "refresh-b", "2026-08-01T20:31:00+00:00")
+
+        proposal = self.review.build_roster_review([first, second], {"version": 1, "core": CORE, "on_deck_limit": 5})
+
+        self.assertEqual(proposal["history"]["run_count"], 2)
+        self.assertEqual(proposal["history"]["distinct_sessions"], 1)
+
+    def test_latest_run_per_market_session_has_equal_weight(self):
+        runs = self.runs(5)
+        late_feed = feed_for(0)
+        late_feed["generated_at"] = "2026-08-01T20:30:00+00:00"
+        late_feed["data"]["O00"]["score"] = 0
+        runs.append(self.review.build_observation_run(late_feed, "refresh-late", "2026-08-01T20:31:00+00:00"))
+
+        proposal = self.review.build_roster_review(runs, {"version": 1, "core": CORE, "on_deck_limit": 5})
+
+        self.assertEqual(proposal["history"]["run_count"], 6)
+        self.assertEqual(proposal["candidate"]["ticker"], "O00")
+        self.assertEqual(proposal["candidate"]["appearances"], 5)
+        self.assertEqual(proposal["candidate"]["average_score"], 73.6)
 
     def test_proposes_one_for_one_review_after_sufficient_history(self):
         roster = {"version": 1, "core": list(CORE), "on_deck_limit": 5}
