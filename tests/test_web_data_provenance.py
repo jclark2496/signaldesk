@@ -93,6 +93,25 @@ class DataProvenanceBrowserTests(unittest.TestCase):
         self.assertIn("Current", self.page.locator("#freshness").inner_text())
         self.assertFalse(self.page.locator("#dataAlert").is_visible())
 
+    def test_political_disclosure_rows_do_not_inherit_app_header_height(self):
+        ticker = next(
+            ticker
+            for ticker, smart in ScenarioHandler.feed["smartData"].items()
+            if (smart.get("political") or {}).get("recent_trades")
+        )
+        self.page.goto(self.base + f"#{ticker}/smart", wait_until="domcontentloaded")
+        self.page.wait_for_selector(".politicalDisclosures .discRow")
+
+        top_heights = self.page.locator(".politicalDisclosures .discTop").evaluate_all(
+            "rows => rows.map(row => row.getBoundingClientRect().height)"
+        )
+        row_heights = self.page.locator(".politicalDisclosures .discRow").evaluate_all(
+            "rows => rows.map(row => row.getBoundingClientRect().height)"
+        )
+
+        self.assertLess(max(top_heights), 40)
+        self.assertLess(max(row_heights), 96)
+
     def test_missing_live_feed_discloses_saved_fallback(self):
         ScenarioHandler.feed_status = 503
         self.load()
