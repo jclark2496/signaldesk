@@ -305,6 +305,10 @@ records = []
 skipped_no_target = []
 skipped_invalid_target = []
 for ticker, d in sorted(data.items()):
+    daily_health = (d.get("source_health") or {}).get("daily") or {}
+    if daily_health.get("history_limited"):
+        skipped_no_target.append({"ticker": ticker, "reason": "limited verified daily history"})
+        continue
     plan = d.get("plan", {})
     chart = d.get("chart", {})
     intraday = d.get("intraday", {})

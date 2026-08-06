@@ -53,6 +53,13 @@ class RefreshTimerContractTests(unittest.TestCase):
                 self.assertIn("decision missing", script)
                 self.assertIn("decision copy is not plain-English enough", script)
 
+    def test_refresh_runners_do_not_snapshot_limited_history_as_invalid_targets(self):
+        for name in ["run_signal_desk_refresh.sh", "run_signal_desk_refresh_vps.sh"]:
+            script = (ROOT / name).read_text()
+            with self.subTest(name=name):
+                self.assertIn('daily_health.get("history_limited")', script)
+                self.assertIn('"reason": "limited verified daily history"', script)
+
 
 if __name__ == "__main__":
     unittest.main()
