@@ -20,7 +20,7 @@ from statistics import mean
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from market_event_calendar import fetch_earnings_window, ticker_calendar
+from market_event_calendar import fetch_earnings_window, fetch_split_window, normalize_split_ratio, ticker_calendar
 from market_data_verification import fetch_daily_history
 from target_integrity import TARGET_MODEL_VERSION
 
@@ -247,7 +247,7 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     splits = [
         {
             "date": datetime.fromtimestamp(int(event["date"]), tz=timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat(),
-            "ratio": str(event.get("splitRatio") or f"{event.get('numerator')}:{event.get('denominator')}"),
+            "ratio": normalize_split_ratio(event.get("splitRatio") or f"{event.get('numerator')}:{event.get('denominator')}"),
         }
         for event in (raw_events.get("splits") or {}).values()
         if isinstance(event, dict) and isinstance(event.get("date"), (int, float))
@@ -304,7 +304,86 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     }
 
 
-def reconcile_verified_daily(yahoo: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
+def reconcile_corporate_actions(
+    yahoo: dict[str, Any],
+    split_calendar: dict[str, Any] | None,
+    bars: list[dict[str, Any]],
+) -> dict[str, Any]:
+    raw_corporate_actions = yahoo.get("corporate_actions")
+    corporate_actions: dict[str, Any] = raw_corporate_actions if isinstance(raw_corporate_actions, dict) else {}
+    raw_splits = corporate_actions.get("splits")
+    splits: list[dict[str, Any]] = raw_splits if isinstance(raw_splits, list) else []
+    raw_dividends = corporate_actions.get("dividends")
+    dividends: list[dict[str, Any]] = raw_dividends if isinstance(raw_dividends, list) else []
+    yahoo_events = []
+    for split in splits:
+        if not isinstance(split, dict):
+            raise ValueError("Yahoo split metadata is invalid")
+        try:
+            split_date = datetime.fromisoformat(str(split.get("date") or "")).date().isoformat()
+            ratio = normalize_split_ratio(split.get("ratio"))
+        except ValueError as exc:
+            raise ValueError("Yahoo split metadata is invalid") from exc
+        yahoo_events.append({"date": split_date, "ratio": ratio})
+
+    calendar = split_calendar if isinstance(split_calendar, dict) else {}
+    events_by_ticker = calendar.get("events_by_ticker")
+    ticker = str(yahoo.get("ticker") or "").upper()
+    raw_nasdaq_events = events_by_ticker.get(ticker, []) if isinstance(events_by_ticker, dict) else []
+    nasdaq_events: list[dict[str, Any]] = raw_nasdaq_events if isinstance(raw_nasdaq_events, list) else []
+    coverage_available = (
+        calendar.get("status") == "available"
+        and isinstance(events_by_ticker, dict)
+        and bool(calendar.get("fetched_at"))
+        and bool(calendar.get("window_start"))
+        and bool(calendar.get("window_end"))
+    )
+    if coverage_available:
+        window_start = str(calendar["window_start"])
+        window_end = str(calendar["window_end"])
+        yahoo_window_events = [event for event in yahoo_events if window_start <= event["date"] <= window_end]
+        yahoo_set = {(event["date"], event["ratio"]) for event in yahoo_window_events}
+        nasdaq_set = {(str(event.get("date")), normalize_split_ratio(event.get("ratio"))) for event in nasdaq_events}
+        agreement_status = "agree" if yahoo_set == nasdaq_set else "disagree"
+    else:
+        yahoo_window_events = []
+        agreement_status = "unavailable"
+
+    all_events = [*yahoo_window_events, *nasdaq_events] if coverage_available else yahoo_events
+    split_dates = sorted({str(event.get("date")) for event in all_events if event.get("date")})
+    sessions_since_latest_split = None
+    if split_dates:
+        latest_split = split_dates[-1]
+        sessions_since_latest_split = sum(1 for bar in bars if str(bar["session_date"]) > latest_split)
+    recent_split = sessions_since_latest_split is not None and sessions_since_latest_split <= 5
+    review_reasons = []
+    if not coverage_available:
+        review_reasons.append("independent split-calendar coverage unavailable")
+    if agreement_status == "disagree":
+        review_reasons.append("Yahoo and Nasdaq split events disagree")
+    if recent_split:
+        review_reasons.append("split occurred within five completed sessions")
+    return {
+        "status": "available" if coverage_available else "unavailable",
+        "provider": "Yahoo chart events + Nasdaq public splits calendar",
+        "fetched_at": calendar.get("fetched_at") or (yahoo.get("source_health") or {}).get("fetched_at"),
+        "window_start": calendar.get("window_start"),
+        "window_end": calendar.get("window_end"),
+        "splits": splits,
+        "nasdaq_splits": nasdaq_events,
+        "dividends": dividends,
+        "agreement_status": agreement_status,
+        "sessions_since_latest_split": sessions_since_latest_split,
+        "review_required": recent_split or (coverage_available and agreement_status == "disagree"),
+        "review_reasons": review_reasons,
+    }
+
+
+def reconcile_verified_daily(
+    yahoo: dict[str, Any],
+    verified: dict[str, Any],
+    split_calendar: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     bars = verified.get("bars") if isinstance(verified, dict) else None
     if not isinstance(bars, list) or len(bars) < 50:
         raise ValueError("verified daily history needs at least 50 bars")
@@ -358,26 +437,7 @@ def reconcile_verified_daily(yahoo: dict[str, Any], verified: dict[str, Any]) ->
     ).astimezone(timezone.utc)
     sma20 = mean(closes[-20:])
     sma50 = mean(closes[-50:])
-    raw_corporate_actions = yahoo.get("corporate_actions")
-    corporate_actions: dict[str, Any] = raw_corporate_actions if isinstance(raw_corporate_actions, dict) else {}
-    raw_splits = corporate_actions.get("splits")
-    splits: list[dict[str, Any]] = raw_splits if isinstance(raw_splits, list) else []
-    split_dates = sorted(str(split.get("date")) for split in splits if isinstance(split, dict) and split.get("date"))
-    sessions_since_latest_split = None
-    if split_dates:
-        latest_split = split_dates[-1]
-        sessions_since_latest_split = sum(1 for bar in bars if str(bar["session_date"]) > latest_split)
-    raw_dividends = corporate_actions.get("dividends")
-    dividends: list[dict[str, Any]] = raw_dividends if isinstance(raw_dividends, list) else []
-    corporate_action_health = {
-        "status": "available",
-        "provider": "Yahoo chart events",
-        "fetched_at": (yahoo.get("source_health") or {}).get("fetched_at"),
-        "splits": splits,
-        "dividends": dividends,
-        "sessions_since_latest_split": sessions_since_latest_split,
-        "review_required": sessions_since_latest_split is not None and sessions_since_latest_split <= 5,
-    }
+    corporate_action_health = reconcile_corporate_actions(yahoo, split_calendar, bars)
     rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
     volume = yahoo.get("volume") if live_session else volumes[-1]
     display_avg_volume = yahoo.get("avg_volume") if live_session else avg_volume
@@ -1231,6 +1291,18 @@ def main() -> int:
         }
         calendar_errors["earnings_window"] = str(calendar_exc)
     calendar_errors.update(earnings_calendar.get("errors") or {})
+    try:
+        split_calendar = fetch_split_window(today_new_york - timedelta(days=14), today_new_york)
+    except Exception as split_calendar_exc:  # noqa: BLE001 - unavailable coverage must block action readiness, not roster publication.
+        split_calendar = {
+            "status": "unavailable",
+            "provider": "Nasdaq public splits calendar",
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "window_start": (today_new_york - timedelta(days=14)).isoformat(),
+            "window_end": today_new_york.isoformat(),
+            "events_by_ticker": {},
+        }
+        calendar_errors["splits_window"] = str(split_calendar_exc)
     seeds = []
     for ticker in scan_universe:
         if ticker.startswith("^"):
@@ -1302,7 +1374,7 @@ def main() -> int:
                 verification_today,
                 asset_class=nasdaq_asset_class(yahoo_candidate),
             )
-            verified_candidate = reconcile_verified_daily(yahoo_candidate, verified_history)
+            verified_candidate = reconcile_verified_daily(yahoo_candidate, verified_history, split_calendar)
             results[ticker] = verified_candidate
             rebuilt = build_seed_candidate(
                 verified_candidate,
@@ -1348,7 +1420,7 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(feed, indent=2) + "\n")
-    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "verification_omitted": verification_omitted, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "news": news_results, "calendar": calendar_results, "intraday": intraday_results, "results": results}, indent=2) + "\n")
+    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "verification_omitted": verification_omitted, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "news": news_results, "calendar": calendar_results, "split_calendar": split_calendar, "intraday": intraday_results, "results": results}, indent=2) + "\n")
     print(json.dumps({"ok": True, "fetched": len(results), "selected": len(seeds), "out": str(args.out), "tickers": [s["ticker"] for s in seeds], "errors": len(errors), "verification_omitted": len(verification_omitted), "calendar_fallbacks": len(calendar_errors)}, indent=2))
     return 0
 

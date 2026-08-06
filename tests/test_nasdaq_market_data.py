@@ -137,6 +137,17 @@ class NasdaqHistoryContractTests(unittest.TestCase):
             },
         }
 
+    def split_calendar(self, events: list[dict] | None = None, status: str = "available") -> dict:
+        events = events or []
+        return {
+            "status": status,
+            "provider": "Nasdaq public splits calendar",
+            "fetched_at": "2026-08-05T20:10:00+00:00",
+            "window_start": "2026-07-22",
+            "window_end": "2026-08-05",
+            "events_by_ticker": {"TEST": events} if events else {},
+        }
+
     def test_reconciliation_uses_verified_history_for_technicals(self):
         yahoo = self.yahoo_chart()
 
@@ -182,6 +193,64 @@ class NasdaqHistoryContractTests(unittest.TestCase):
 
         self.assertTrue(result["corporate_action_health"]["review_required"])
         self.assertEqual(result["corporate_action_health"]["sessions_since_latest_split"], 1)
+
+    def test_reconciliation_accepts_independent_no_split_coverage(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [], "dividends": []}
+
+        result = universe_scan.reconcile_verified_daily(yahoo, self.verified_history(), self.split_calendar())
+
+        health = result["corporate_action_health"]
+        self.assertEqual(health["status"], "available")
+        self.assertEqual(health["agreement_status"], "agree")
+        self.assertFalse(health["review_required"])
+
+    def test_reconciliation_fails_closed_when_independent_split_coverage_is_unavailable(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [], "dividends": []}
+
+        result = universe_scan.reconcile_verified_daily(
+            yahoo,
+            self.verified_history(),
+            self.split_calendar(status="unavailable"),
+        )
+
+        self.assertEqual(result["corporate_action_health"]["status"], "unavailable")
+
+    def test_reconciliation_requires_review_for_nasdaq_only_recent_split(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [], "dividends": []}
+        nasdaq_event = {"symbol": "TEST", "date": "2026-08-04", "ratio": "10:1"}
+
+        result = universe_scan.reconcile_verified_daily(
+            yahoo,
+            self.verified_history(),
+            self.split_calendar([nasdaq_event]),
+        )
+
+        health = result["corporate_action_health"]
+        self.assertEqual(health["agreement_status"], "disagree")
+        self.assertTrue(health["review_required"])
+        self.assertEqual(health["sessions_since_latest_split"], 1)
+
+    def test_reconciliation_requires_review_for_ratio_disagreement(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [{"date": "2026-08-04", "ratio": "2:1"}], "dividends": []}
+        nasdaq_event = {"symbol": "TEST", "date": "2026-08-04", "ratio": "10:1"}
+
+        result = universe_scan.reconcile_verified_daily(
+            yahoo,
+            self.verified_history(),
+            self.split_calendar([nasdaq_event]),
+        )
+
+        health = result["corporate_action_health"]
+        self.assertEqual(health["agreement_status"], "disagree")
+        self.assertTrue(health["review_required"])
 
     def test_nasdaq_asset_class_uses_yahoo_instrument_type(self):
         self.assertEqual(universe_scan.nasdaq_asset_class({"instrument_type": "ETF"}), "etf")

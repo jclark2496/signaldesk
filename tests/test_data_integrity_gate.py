@@ -247,6 +247,21 @@ class DataIntegrityGateTests(unittest.TestCase):
         self.assertFalse(gate["trade_ready"])
         self.assertTrue(any("recent split" in value for value in gate["blockers"]))
 
+    def test_unavailable_independent_split_coverage_blocks_active_guidance(self):
+        health = self.valid_source_health()
+        health["corporate_actions"] = {
+            "status": "unavailable",
+            "provider": "Yahoo chart events + Nasdaq public splits calendar",
+            "fetched_at": "2026-08-05T19:44:45+00:00",
+            "agreement_status": "unavailable",
+            "review_required": False,
+        }
+
+        gate = self.signals.data_integrity_gate({"source_health": health})
+
+        self.assertFalse(gate["trade_ready"])
+        self.assertIn("corporate-action source is unavailable", gate["blockers"])
+
     def test_available_label_without_provenance_timestamp_still_blocks(self):
         health = self.valid_source_health()
         health["news"].pop("fetched_at")
