@@ -93,6 +93,11 @@ def data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
         if not sources[key].get("market_session_date"):
             blockers.append(f"{display_names[key]} market session is unavailable")
 
+    daily_bar_count = sources["daily"].get("bar_count")
+    required_daily_bars = sources["daily"].get("required_bar_count")
+    if sources["daily"].get("history_limited"):
+        blockers.append(f"verified daily history has only {daily_bar_count} bars; {required_daily_bars} required for trade guidance")
+
     reference_times = [
         parsed
         for parsed in (parse_source_timestamp(source.get("fetched_at")) for source in sources.values())

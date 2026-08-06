@@ -66,6 +66,16 @@ class DataIntegrityGateTests(unittest.TestCase):
         self.assertEqual(gate["market_session_date"], "2026-08-05")
         self.assertLess(gate["price_divergence_pct"], 1.0)
 
+    def test_limited_daily_history_blocks_trade_guidance_without_hiding_available_data(self):
+        health = self.valid_source_health()
+        health["daily"].update({"history_limited": True, "bar_count": 5, "required_bar_count": 50})
+
+        gate = self.signals.data_integrity_gate({"source_health": health})
+
+        self.assertFalse(gate["trade_ready"])
+        self.assertEqual(gate["status"], "blocked")
+        self.assertIn("verified daily history has only 5 bars; 50 required for trade guidance", gate["blockers"])
+
     def test_partial_event_calendar_coverage_is_not_trade_ready(self):
         health = self.valid_source_health()
         health["event_calendar"] = {

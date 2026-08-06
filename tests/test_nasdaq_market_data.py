@@ -159,6 +159,29 @@ class NasdaqHistoryContractTests(unittest.TestCase):
         self.assertEqual(reconciled["volume"], 1_590_000)
         self.assertAlmostEqual(reconciled["sma50"], sum(row["close"] for row in self.verified_history()["bars"][-50:]) / 50)
 
+    def test_limited_history_team_idea_preserves_verified_analysis_but_marks_history_limited(self):
+        verified = self.verified_history()
+        verified["bars"] = verified["bars"][-5:]
+        verified["bar_count"] = len(verified["bars"])
+        yahoo = self.yahoo_chart()
+
+        result = universe_scan.reconcile_limited_history_team_idea(yahoo, verified, self.split_calendar())
+
+        self.assertEqual(result["price"], 120.05)
+        self.assertEqual(result["source_health"]["bar_count"], 5)
+        self.assertEqual(result["source_health"]["required_bar_count"], 50)
+        self.assertTrue(result["source_health"]["history_limited"])
+        self.assertEqual(result["source_health"]["provider"], "Nasdaq public historical endpoint")
+        self.assertEqual(result["corporate_action_health"]["status"], "available")
+
+    def test_limited_history_team_idea_still_requires_cross_source_agreement(self):
+        verified = self.verified_history()
+        verified["bars"] = verified["bars"][-5:]
+        verified["bar_count"] = len(verified["bars"])
+
+        with self.assertRaisesRegex(ValueError, "price disagreement"):
+            universe_scan.reconcile_limited_history_team_idea(self.yahoo_chart(history_price=123.0), verified)
+
     def test_reconciliation_rejects_cross_source_price_disagreement(self):
         yahoo = self.yahoo_chart(history_price=123.0)
 

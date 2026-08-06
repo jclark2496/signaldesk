@@ -31,6 +31,7 @@ DEFAULT_TEAM_IDEAS = ROOT / "team_ideas.json"
 DEFAULT_DESK_ROSTER = ROOT / "desk_roster.json"
 TEAM_IDEA_TICKER = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 NASDAQ_CANDIDATE_VERIFICATION_BUDGET = 22
+VERIFIED_DAILY_MIN_BARS = 50
 
 STARTER_UNIVERSE = [
     # Mega / liquid tech
@@ -51,14 +52,14 @@ SECTOR_MAP = {
     "TSLA":"auto_ev","RIVN":"auto_ev","LCID":"auto_ev",
     "COIN":"crypto_beta","MSTR":"crypto_beta","HOOD":"fintech","SOFI":"fintech","AFRM":"fintech","UPST":"fintech","XYZ":"fintech","PYPL":"fintech",
     "SHOP":"software","ROKU":"software","UBER":"software","LYFT":"software","DKNG":"software","RBLX":"software",
-    "JPM":"fintech","BAC":"fintech","GS":"fintech","XOM":"energy","CVX":"energy","OXY":"energy","LLY":"healthcare","UNH":"healthcare","MRNA":"healthcare","PFE":"healthcare","BA":"industrials","CAT":"industrials","DE":"industrials","GE":"industrials","NKE":"consumer","WMT":"consumer","COST":"consumer","DIS":"consumer",
+    "JPM":"fintech","BAC":"fintech","GS":"fintech","XOM":"energy","CVX":"energy","OXY":"energy","LLY":"healthcare","UNH":"healthcare","MRNA":"healthcare","PFE":"healthcare","BA":"industrials","CAT":"industrials","DE":"industrials","GE":"industrials","SPCX":"industrials","NKE":"consumer","WMT":"consumer","COST":"consumer","DIS":"consumer",
 }
 
 COMPANY = {
     "NVDA":"NVIDIA","AMD":"Advanced Micro Devices","AVGO":"Broadcom","ARM":"Arm Holdings","SMCI":"Super Micro Computer","TSM":"Taiwan Semiconductor","MU":"Micron","MRVL":"Marvell","ASML":"ASML","AMAT":"Applied Materials","LRCX":"Lam Research","KLAC":"KLA",
     "AAPL":"Apple","MSFT":"Microsoft","META":"Meta Platforms","GOOGL":"Alphabet","AMZN":"Amazon","NFLX":"Netflix","CRM":"Salesforce","ORCL":"Oracle","ADBE":"Adobe","NOW":"ServiceNow","SNOW":"Snowflake","DDOG":"Datadog","NET":"Cloudflare","PLTR":"Palantir","CRWD":"CrowdStrike","PANW":"Palo Alto Networks","ZS":"Zscaler",
     "TSLA":"Tesla","RIVN":"Rivian","LCID":"Lucid","COIN":"Coinbase","MSTR":"MicroStrategy","HOOD":"Robinhood","SOFI":"SoFi","AFRM":"Affirm","UPST":"Upstart","XYZ":"Block","PYPL":"PayPal","SHOP":"Shopify","ROKU":"Roku","UBER":"Uber","LYFT":"Lyft","DKNG":"DraftKings","RBLX":"Roblox",
-    "JPM":"JPMorgan Chase","BAC":"Bank of America","GS":"Goldman Sachs","XOM":"Exxon Mobil","CVX":"Chevron","OXY":"Occidental Petroleum","LLY":"Eli Lilly","UNH":"UnitedHealth Group","MRNA":"Moderna","PFE":"Pfizer","BA":"Boeing","CAT":"Caterpillar","DE":"Deere","GE":"GE Aerospace","NKE":"Nike","WMT":"Walmart","COST":"Costco","DIS":"Walt Disney",
+    "JPM":"JPMorgan Chase","BAC":"Bank of America","GS":"Goldman Sachs","XOM":"Exxon Mobil","CVX":"Chevron","OXY":"Occidental Petroleum","LLY":"Eli Lilly","UNH":"UnitedHealth Group","MRNA":"Moderna","PFE":"Pfizer","BA":"Boeing","CAT":"Caterpillar","DE":"Deere","GE":"GE Aerospace","SPCX":"SpaceX","NKE":"Nike","WMT":"Walmart","COST":"Costco","DIS":"Walt Disney",
 }
 
 NEWS_TICKER_ALIASES = {
@@ -385,8 +386,8 @@ def reconcile_verified_daily(
     split_calendar: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bars = verified.get("bars") if isinstance(verified, dict) else None
-    if not isinstance(bars, list) or len(bars) < 50:
-        raise ValueError("verified daily history needs at least 50 bars")
+    if not isinstance(bars, list) or len(bars) < VERIFIED_DAILY_MIN_BARS:
+        raise ValueError(f"verified daily history needs at least {VERIFIED_DAILY_MIN_BARS} bars")
     raw_yahoo_health = yahoo.get("source_health")
     yahoo_health: dict[str, Any] = raw_yahoo_health if isinstance(raw_yahoo_health, dict) else {}
     yahoo_price = yahoo.get("price")
@@ -481,6 +482,106 @@ def reconcile_verified_daily(
         "corporate_action_health": corporate_action_health,
     })
     return reconciled
+
+
+def reconcile_limited_history_team_idea(
+    yahoo: dict[str, Any],
+    verified: dict[str, Any],
+    split_calendar: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    bars = verified.get("bars") if isinstance(verified, dict) else None
+    if not isinstance(bars, list) or len(bars) < 2:
+        raise ValueError("limited-history Team Idea needs at least 2 verified daily bars")
+    raw_yahoo_health = yahoo.get("source_health")
+    yahoo_health: dict[str, Any] = raw_yahoo_health if isinstance(raw_yahoo_health, dict) else {}
+    yahoo_price = yahoo.get("price")
+    verified_price = verified.get("price")
+    verified_session = str(verified.get("market_session_date") or bars[-1]["session_date"])
+    raw_yahoo_history = yahoo.get("daily_history")
+    yahoo_history = raw_yahoo_history if isinstance(raw_yahoo_history, list) else []
+    matching_yahoo_bar = next(
+        (row for row in yahoo_history if isinstance(row, dict) and row.get("session_date") == verified_session),
+        None,
+    )
+    if matching_yahoo_bar is None:
+        raise ValueError("cross-source daily session disagreement")
+    yahoo_history_price = matching_yahoo_bar.get("close")
+    if not isinstance(yahoo_history_price, (int, float)) or not isinstance(verified_price, (int, float)) or verified_price <= 0:
+        raise ValueError("cross-source prices are unavailable")
+    divergence = abs(float(yahoo_history_price) - float(verified_price)) / float(verified_price) * 100.0
+    if divergence > 1.0:
+        raise ValueError(f"cross-source price disagreement is {divergence:.3f}%")
+    if not isinstance(yahoo_price, (int, float)) or not math.isfinite(float(yahoo_price)) or float(yahoo_price) <= 0:
+        raise ValueError("current Yahoo quote is unavailable")
+    yahoo_session = str(yahoo_health.get("market_session_date") or "")
+    try:
+        yahoo_session_date = datetime.fromisoformat(yahoo_session).date()
+        verified_session_date = datetime.fromisoformat(verified_session).date()
+    except ValueError as exc:
+        raise ValueError("cross-source market session is invalid") from exc
+    if yahoo_session_date < verified_session_date:
+        raise ValueError("Yahoo quote session predates verified daily history")
+    live_session = yahoo_session_date > verified_session_date
+
+    closes = [float(row["close"]) for row in bars]
+    highs = [float(row["high"]) for row in bars]
+    lows = [float(row["low"]) for row in bars]
+    volumes = [float(row["volume"]) for row in bars]
+    price = float(yahoo_price)
+    previous_close = float(verified_price) if live_session else closes[-2]
+    prior_volumes = volumes[-21:-1]
+    avg_volume = mean(prior_volumes) if prior_volumes else volumes[-1]
+    true_ranges = [
+        max(highs[index] - lows[index], abs(highs[index] - closes[index - 1]), abs(lows[index] - closes[index - 1]))
+        for index in range(1, len(closes))
+    ]
+    session_close = datetime.combine(
+        verified_session_date,
+        datetime_time(16, 0),
+        tzinfo=ZoneInfo("America/New_York"),
+    ).astimezone(timezone.utc)
+    rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
+    volume = yahoo.get("volume") if live_session else volumes[-1]
+    observed_closes = closes[-5:]
+    limited = dict(yahoo)
+    limited.pop("daily_history", None)
+    limited.update({
+        "price": price,
+        "prev_close": previous_close,
+        "day_change_pct": (price - previous_close) / previous_close * 100.0,
+        "rel_volume": rel_volume,
+        "volume": volume,
+        "avg_volume": yahoo.get("avg_volume") if live_session else avg_volume,
+        "sma10": mean(closes[-10:]),
+        "sma20": mean(closes[-20:]),
+        "sma50": mean(closes),
+        "atr14": mean(true_ranges) if true_ranges else None,
+        "hi10": max(highs[-10:]),
+        "lo10": min(lows[-10:]),
+        "hi20": max(highs[-20:]),
+        "lo20": min(lows[-20:]),
+        "hi60": max(highs),
+        "low_today": yahoo.get("low_today") if live_session else lows[-1],
+        "high_today": yahoo.get("high_today") if live_session else highs[-1],
+        "change_5d_pct": (price - observed_closes[0]) / observed_closes[0] * 100.0,
+        "above_20d": price >= mean(closes[-20:]),
+        "above_50d": price >= mean(closes),
+        "source_health": {
+            "status": "available",
+            "provider": verified.get("provider", "Nasdaq public historical endpoint"),
+            "fetched_at": verified.get("fetched_at"),
+            "latest_bar_at": session_close.isoformat(),
+            "market_session_date": verified_session,
+            "price": float(verified_price),
+            "bar_count": len(bars),
+            "required_bar_count": VERIFIED_DAILY_MIN_BARS,
+            "history_limited": True,
+            "cross_source_price_divergence_pct": round(divergence, 4),
+        },
+        "quote_source_health": dict(yahoo_health),
+        "corporate_action_health": reconcile_corporate_actions(yahoo, split_calendar, bars),
+    })
+    return limited
 
 
 def nasdaq_asset_class(candidate: dict[str, Any]) -> str:
@@ -1367,6 +1468,7 @@ def main() -> int:
         if not yahoo_candidate:
             errors[ticker] = "Yahoo discovery candidate missing before verification"
             continue
+        verified_history: dict[str, Any] = {}
         try:
             verified_history = fetch_daily_history(
                 ticker,
@@ -1387,7 +1489,21 @@ def main() -> int:
                 rebuilt = attach_team_idea(rebuilt, seed["team_idea"])
             verified_seeds.append(rebuilt)
         except Exception as verification_exc:  # noqa: BLE001 - failed verification removes the candidate.
-            errors[ticker] = str(verification_exc)
+            if seed.get("team_idea") and str(verification_exc) == f"verified daily history needs at least {VERIFIED_DAILY_MIN_BARS} bars":
+                try:
+                    limited_candidate = reconcile_limited_history_team_idea(yahoo_candidate, verified_history, split_calendar)
+                    rebuilt = build_seed_candidate(
+                        limited_candidate,
+                        seed.get("catalyst_detail"),
+                        seed.get("intraday"),
+                        seed.get("event_risk"),
+                        seed.get("news"),
+                    )
+                    verified_seeds.append(attach_team_idea(rebuilt, seed["team_idea"]))
+                except Exception as limited_exc:  # noqa: BLE001 - invalid limited data still fails closed.
+                    errors[ticker] = str(limited_exc)
+            else:
+                errors[ticker] = str(verification_exc)
         time.sleep(0.08)
 
     # Keep every verified configured Core name, fill only the verified On Deck lane,
