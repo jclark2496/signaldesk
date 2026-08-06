@@ -137,6 +137,17 @@ class NasdaqHistoryContractTests(unittest.TestCase):
             },
         }
 
+    def split_calendar(self, events: list[dict] | None = None, status: str = "available") -> dict:
+        events = events or []
+        return {
+            "status": status,
+            "provider": "Nasdaq public splits calendar",
+            "fetched_at": "2026-08-05T20:10:00+00:00",
+            "window_start": "2026-07-22",
+            "window_end": "2026-08-05",
+            "events_by_ticker": {"TEST": events} if events else {},
+        }
+
     def test_reconciliation_uses_verified_history_for_technicals(self):
         yahoo = self.yahoo_chart()
 
@@ -147,6 +158,53 @@ class NasdaqHistoryContractTests(unittest.TestCase):
         self.assertEqual(reconciled["source_health"]["market_session_date"], "2026-08-05")
         self.assertEqual(reconciled["volume"], 1_590_000)
         self.assertAlmostEqual(reconciled["sma50"], sum(row["close"] for row in self.verified_history()["bars"][-50:]) / 50)
+
+    def test_limited_history_team_idea_preserves_verified_analysis_but_marks_history_limited(self):
+        verified = self.verified_history()
+        verified["bars"] = verified["bars"][-5:]
+        verified["bar_count"] = len(verified["bars"])
+        yahoo = self.yahoo_chart()
+
+        result = universe_scan.reconcile_limited_history_team_idea(yahoo, verified, self.split_calendar())
+
+        self.assertEqual(result["price"], 120.05)
+        self.assertEqual(result["source_health"]["bar_count"], 5)
+        self.assertEqual(result["source_health"]["required_bar_count"], 50)
+        self.assertTrue(result["source_health"]["history_limited"])
+        self.assertEqual(result["source_health"]["provider"], "Nasdaq public historical endpoint")
+        self.assertEqual(result["corporate_action_health"]["status"], "available")
+        for field in ("sma10", "sma20", "sma50", "atr14", "hi10", "lo10", "hi20", "lo20", "hi60", "change_5d_pct", "above_20d", "above_50d"):
+            self.assertIsNone(result[field])
+
+        candidate = universe_scan.build_seed_candidate(result)
+        self.assertEqual(candidate["setup"], "Limited history — newly listed")
+        self.assertEqual(candidate["recClass_seed"], "wait")
+        self.assertEqual(candidate["chart"]["entry"], "N/A")
+        self.assertEqual(candidate["chart"]["stop"], "N/A")
+        self.assertEqual(candidate["risk_reward"]["r_to_target1"], 0.0)
+        self.assertEqual(candidate["score_inputs"]["technical"], 0)
+
+    def test_limited_history_never_publishes_partial_window_technicals(self):
+        for bar_count in (2, 5, 10, 14, 20, 49):
+            with self.subTest(bar_count=bar_count):
+                verified = self.verified_history()
+                verified["bars"] = verified["bars"][-bar_count:]
+                verified["bar_count"] = bar_count
+                result = universe_scan.reconcile_limited_history_team_idea(self.yahoo_chart(), verified, self.split_calendar())
+
+                self.assertIsNone(result["sma10"])
+                self.assertIsNone(result["sma20"])
+                self.assertIsNone(result["sma50"])
+                self.assertIsNone(result["atr14"])
+                self.assertIsNone(result["change_5d_pct"])
+
+    def test_limited_history_team_idea_still_requires_cross_source_agreement(self):
+        verified = self.verified_history()
+        verified["bars"] = verified["bars"][-5:]
+        verified["bar_count"] = len(verified["bars"])
+
+        with self.assertRaisesRegex(ValueError, "price disagreement"):
+            universe_scan.reconcile_limited_history_team_idea(self.yahoo_chart(history_price=123.0), verified)
 
     def test_reconciliation_rejects_cross_source_price_disagreement(self):
         yahoo = self.yahoo_chart(history_price=123.0)
@@ -182,6 +240,64 @@ class NasdaqHistoryContractTests(unittest.TestCase):
 
         self.assertTrue(result["corporate_action_health"]["review_required"])
         self.assertEqual(result["corporate_action_health"]["sessions_since_latest_split"], 1)
+
+    def test_reconciliation_accepts_independent_no_split_coverage(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [], "dividends": []}
+
+        result = universe_scan.reconcile_verified_daily(yahoo, self.verified_history(), self.split_calendar())
+
+        health = result["corporate_action_health"]
+        self.assertEqual(health["status"], "available")
+        self.assertEqual(health["agreement_status"], "agree")
+        self.assertFalse(health["review_required"])
+
+    def test_reconciliation_fails_closed_when_independent_split_coverage_is_unavailable(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [], "dividends": []}
+
+        result = universe_scan.reconcile_verified_daily(
+            yahoo,
+            self.verified_history(),
+            self.split_calendar(status="unavailable"),
+        )
+
+        self.assertEqual(result["corporate_action_health"]["status"], "unavailable")
+
+    def test_reconciliation_requires_review_for_nasdaq_only_recent_split(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [], "dividends": []}
+        nasdaq_event = {"symbol": "TEST", "date": "2026-08-04", "ratio": "10:1"}
+
+        result = universe_scan.reconcile_verified_daily(
+            yahoo,
+            self.verified_history(),
+            self.split_calendar([nasdaq_event]),
+        )
+
+        health = result["corporate_action_health"]
+        self.assertEqual(health["agreement_status"], "disagree")
+        self.assertTrue(health["review_required"])
+        self.assertEqual(health["sessions_since_latest_split"], 1)
+
+    def test_reconciliation_requires_review_for_ratio_disagreement(self):
+        yahoo = self.yahoo_chart()
+        yahoo["source_health"]["fetched_at"] = "2026-08-05T20:10:00+00:00"
+        yahoo["corporate_actions"] = {"splits": [{"date": "2026-08-04", "ratio": "2:1"}], "dividends": []}
+        nasdaq_event = {"symbol": "TEST", "date": "2026-08-04", "ratio": "10:1"}
+
+        result = universe_scan.reconcile_verified_daily(
+            yahoo,
+            self.verified_history(),
+            self.split_calendar([nasdaq_event]),
+        )
+
+        health = result["corporate_action_health"]
+        self.assertEqual(health["agreement_status"], "disagree")
+        self.assertTrue(health["review_required"])
 
     def test_nasdaq_asset_class_uses_yahoo_instrument_type(self):
         self.assertEqual(universe_scan.nasdaq_asset_class({"instrument_type": "ETF"}), "etf")

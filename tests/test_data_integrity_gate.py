@@ -66,6 +66,49 @@ class DataIntegrityGateTests(unittest.TestCase):
         self.assertEqual(gate["market_session_date"], "2026-08-05")
         self.assertLess(gate["price_divergence_pct"], 1.0)
 
+    def test_limited_daily_history_blocks_trade_guidance_without_hiding_available_data(self):
+        health = self.valid_source_health()
+        health["daily"].update({"history_limited": True, "bar_count": 5, "required_bar_count": 50})
+
+        gate = self.signals.data_integrity_gate({"source_health": health})
+
+        self.assertFalse(gate["trade_ready"])
+        self.assertEqual(gate["status"], "blocked")
+        self.assertIn("verified daily history has only 5 bars; 50 required for trade guidance", gate["blockers"])
+
+    def test_limited_daily_history_cannot_receive_a_visible_trade_score(self):
+        seed = {
+            "source_health": {"daily": {"history_limited": True}},
+            "score_inputs": {
+                "trend": 20,
+                "volume": 20,
+                "catalyst": 20,
+                "technical": 20,
+                "risk_reward": 15,
+                "timing": 10,
+                "market_fit": 10,
+                "smart_context": 5,
+                "trap_risk": 0,
+            },
+            "lists": ["friend"],
+            "recClass_seed": "buy",
+            "recLine_seed": "Buy above 100",
+            "chart": {"entry": "N/A", "stop": "N/A"},
+            "plan": {"Buy trigger": "None — insufficient verified history"},
+        }
+
+        self.signals.refresh_trade_levels_from_price(seed, 100.0)
+        scored = self.signals.score_candidate(seed)
+
+        self.assertEqual(seed["recLine_seed"], "Buy above 100")
+        self.assertEqual(seed["chart"], {"entry": "N/A", "stop": "N/A"})
+        self.assertEqual(seed["plan"], {"Buy trigger": "None — insufficient verified history"})
+        self.assertEqual(scored.day_score, 0)
+        self.assertEqual(scored.swing_score, 0)
+        self.assertEqual(scored.visible_score, 0)
+        self.assertEqual(scored.rec_class, "wait")
+        self.assertEqual(scored.lists, ["friend"])
+
     def test_partial_event_calendar_coverage_is_not_trade_ready(self):
         health = self.valid_source_health()
         health["event_calendar"] = {
@@ -246,6 +289,21 @@ class DataIntegrityGateTests(unittest.TestCase):
 
         self.assertFalse(gate["trade_ready"])
         self.assertTrue(any("recent split" in value for value in gate["blockers"]))
+
+    def test_unavailable_independent_split_coverage_blocks_active_guidance(self):
+        health = self.valid_source_health()
+        health["corporate_actions"] = {
+            "status": "unavailable",
+            "provider": "Yahoo chart events + Nasdaq public splits calendar",
+            "fetched_at": "2026-08-05T19:44:45+00:00",
+            "agreement_status": "unavailable",
+            "review_required": False,
+        }
+
+        gate = self.signals.data_integrity_gate({"source_health": health})
+
+        self.assertFalse(gate["trade_ready"])
+        self.assertIn("corporate-action source is unavailable", gate["blockers"])
 
     def test_available_label_without_provenance_timestamp_still_blocks(self):
         health = self.valid_source_health()

@@ -94,5 +94,74 @@ class NasdaqEventCalendarTests(unittest.TestCase):
         self.assertEqual(result["failed_dates"], ["2026-08-07"])
 
 
+class NasdaqSplitCalendarTests(unittest.TestCase):
+    def payload(self) -> dict:
+        return {
+            "status": {"rCode": 200, "bCodeMessage": None},
+            "data": {
+                "asOf": "Thu, Aug 6, 2026",
+                "rows": [
+                    {"symbol": "RMTI", "name": "Rockwell Medical, Inc.", "ratio": "1 : 10", "executionDate": "8/01/2026"},
+                    {"symbol": "IESC", "name": "IES Holdings, Inc.", "ratio": "2:1", "executionDate": "8/24/2026"},
+                ],
+            },
+        }
+
+    def test_parses_bounded_completed_split_window(self):
+        result = calendar.parse_split_window(
+            self.payload(),
+            date(2026, 7, 23),
+            date(2026, 8, 6),
+            fetched_at="2026-08-06T17:00:00+00:00",
+        )
+
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["as_of"], "2026-08-06")
+        self.assertEqual(result["window_start"], "2026-07-23")
+        self.assertEqual(result["window_end"], "2026-08-06")
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["events_by_ticker"]["RMTI"][0]["ratio"], "1:10")
+        self.assertNotIn("IESC", result["events_by_ticker"])
+
+    def test_rejects_stale_coverage_and_events_before_requested_start(self):
+        stale = self.payload()
+        stale["data"]["asOf"] = "Wed, Aug 5, 2026"
+        with self.assertRaisesRegex(ValueError, "does not cover"):
+            calendar.parse_split_window(stale, date(2026, 7, 23), date(2026, 8, 6))
+
+        out_of_window = self.payload()
+        out_of_window["data"]["rows"][0]["executionDate"] = "7/22/2026"
+        with self.assertRaisesRegex(ValueError, "precedes requested start"):
+            calendar.parse_split_window(out_of_window, date(2026, 7, 23), date(2026, 8, 6))
+
+    def test_rejects_bad_status_ratio_and_duplicate_events(self):
+        failed = self.payload()
+        failed["status"]["rCode"] = 500
+        with self.assertRaisesRegex(ValueError, "splits calendar failed"):
+            calendar.parse_split_window(failed, date(2026, 7, 23), date(2026, 8, 6))
+
+        bad_ratio = self.payload()
+        bad_ratio["data"]["rows"][0]["ratio"] = "not supplied"
+        with self.assertRaisesRegex(ValueError, "ratio is invalid"):
+            calendar.parse_split_window(bad_ratio, date(2026, 7, 23), date(2026, 8, 6))
+
+        duplicate = self.payload()
+        duplicate["data"]["rows"].append(dict(duplicate["data"]["rows"][0]))
+        with self.assertRaisesRegex(ValueError, "duplicates RMTI"):
+            calendar.parse_split_window(duplicate, date(2026, 7, 23), date(2026, 8, 6))
+
+    def test_normalizes_stock_dividend_percentages_as_ratios(self):
+        payload = self.payload()
+        payload["data"]["rows"][0]["ratio"] = "5%"
+
+        result = calendar.parse_split_window(payload, date(2026, 7, 23), date(2026, 8, 6))
+
+        self.assertEqual(result["events_by_ticker"]["RMTI"][0]["ratio"], "21:20")
+
+    def test_rejects_inverted_window(self):
+        with self.assertRaisesRegex(ValueError, "end precedes start"):
+            calendar.parse_split_window(self.payload(), date(2026, 8, 7), date(2026, 8, 6))
+
+
 if __name__ == "__main__":
     unittest.main()

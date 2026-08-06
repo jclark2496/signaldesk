@@ -20,7 +20,7 @@ from statistics import mean
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from market_event_calendar import fetch_earnings_window, ticker_calendar
+from market_event_calendar import fetch_earnings_window, fetch_split_window, normalize_split_ratio, ticker_calendar
 from market_data_verification import fetch_daily_history
 from target_integrity import TARGET_MODEL_VERSION
 
@@ -31,6 +31,7 @@ DEFAULT_TEAM_IDEAS = ROOT / "team_ideas.json"
 DEFAULT_DESK_ROSTER = ROOT / "desk_roster.json"
 TEAM_IDEA_TICKER = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 NASDAQ_CANDIDATE_VERIFICATION_BUDGET = 22
+VERIFIED_DAILY_MIN_BARS = 50
 
 STARTER_UNIVERSE = [
     # Mega / liquid tech
@@ -51,14 +52,14 @@ SECTOR_MAP = {
     "TSLA":"auto_ev","RIVN":"auto_ev","LCID":"auto_ev",
     "COIN":"crypto_beta","MSTR":"crypto_beta","HOOD":"fintech","SOFI":"fintech","AFRM":"fintech","UPST":"fintech","XYZ":"fintech","PYPL":"fintech",
     "SHOP":"software","ROKU":"software","UBER":"software","LYFT":"software","DKNG":"software","RBLX":"software",
-    "JPM":"fintech","BAC":"fintech","GS":"fintech","XOM":"energy","CVX":"energy","OXY":"energy","LLY":"healthcare","UNH":"healthcare","MRNA":"healthcare","PFE":"healthcare","BA":"industrials","CAT":"industrials","DE":"industrials","GE":"industrials","NKE":"consumer","WMT":"consumer","COST":"consumer","DIS":"consumer",
+    "JPM":"fintech","BAC":"fintech","GS":"fintech","XOM":"energy","CVX":"energy","OXY":"energy","LLY":"healthcare","UNH":"healthcare","MRNA":"healthcare","PFE":"healthcare","BA":"industrials","CAT":"industrials","DE":"industrials","GE":"industrials","SPCX":"industrials","NKE":"consumer","WMT":"consumer","COST":"consumer","DIS":"consumer",
 }
 
 COMPANY = {
     "NVDA":"NVIDIA","AMD":"Advanced Micro Devices","AVGO":"Broadcom","ARM":"Arm Holdings","SMCI":"Super Micro Computer","TSM":"Taiwan Semiconductor","MU":"Micron","MRVL":"Marvell","ASML":"ASML","AMAT":"Applied Materials","LRCX":"Lam Research","KLAC":"KLA",
     "AAPL":"Apple","MSFT":"Microsoft","META":"Meta Platforms","GOOGL":"Alphabet","AMZN":"Amazon","NFLX":"Netflix","CRM":"Salesforce","ORCL":"Oracle","ADBE":"Adobe","NOW":"ServiceNow","SNOW":"Snowflake","DDOG":"Datadog","NET":"Cloudflare","PLTR":"Palantir","CRWD":"CrowdStrike","PANW":"Palo Alto Networks","ZS":"Zscaler",
     "TSLA":"Tesla","RIVN":"Rivian","LCID":"Lucid","COIN":"Coinbase","MSTR":"MicroStrategy","HOOD":"Robinhood","SOFI":"SoFi","AFRM":"Affirm","UPST":"Upstart","XYZ":"Block","PYPL":"PayPal","SHOP":"Shopify","ROKU":"Roku","UBER":"Uber","LYFT":"Lyft","DKNG":"DraftKings","RBLX":"Roblox",
-    "JPM":"JPMorgan Chase","BAC":"Bank of America","GS":"Goldman Sachs","XOM":"Exxon Mobil","CVX":"Chevron","OXY":"Occidental Petroleum","LLY":"Eli Lilly","UNH":"UnitedHealth Group","MRNA":"Moderna","PFE":"Pfizer","BA":"Boeing","CAT":"Caterpillar","DE":"Deere","GE":"GE Aerospace","NKE":"Nike","WMT":"Walmart","COST":"Costco","DIS":"Walt Disney",
+    "JPM":"JPMorgan Chase","BAC":"Bank of America","GS":"Goldman Sachs","XOM":"Exxon Mobil","CVX":"Chevron","OXY":"Occidental Petroleum","LLY":"Eli Lilly","UNH":"UnitedHealth Group","MRNA":"Moderna","PFE":"Pfizer","BA":"Boeing","CAT":"Caterpillar","DE":"Deere","GE":"GE Aerospace","SPCX":"SpaceX","NKE":"Nike","WMT":"Walmart","COST":"Costco","DIS":"Walt Disney",
 }
 
 NEWS_TICKER_ALIASES = {
@@ -247,7 +248,7 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     splits = [
         {
             "date": datetime.fromtimestamp(int(event["date"]), tz=timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat(),
-            "ratio": str(event.get("splitRatio") or f"{event.get('numerator')}:{event.get('denominator')}"),
+            "ratio": normalize_split_ratio(event.get("splitRatio") or f"{event.get('numerator')}:{event.get('denominator')}"),
         }
         for event in (raw_events.get("splits") or {}).values()
         if isinstance(event, dict) and isinstance(event.get("date"), (int, float))
@@ -304,10 +305,89 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     }
 
 
-def reconcile_verified_daily(yahoo: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
+def reconcile_corporate_actions(
+    yahoo: dict[str, Any],
+    split_calendar: dict[str, Any] | None,
+    bars: list[dict[str, Any]],
+) -> dict[str, Any]:
+    raw_corporate_actions = yahoo.get("corporate_actions")
+    corporate_actions: dict[str, Any] = raw_corporate_actions if isinstance(raw_corporate_actions, dict) else {}
+    raw_splits = corporate_actions.get("splits")
+    splits: list[dict[str, Any]] = raw_splits if isinstance(raw_splits, list) else []
+    raw_dividends = corporate_actions.get("dividends")
+    dividends: list[dict[str, Any]] = raw_dividends if isinstance(raw_dividends, list) else []
+    yahoo_events = []
+    for split in splits:
+        if not isinstance(split, dict):
+            raise ValueError("Yahoo split metadata is invalid")
+        try:
+            split_date = datetime.fromisoformat(str(split.get("date") or "")).date().isoformat()
+            ratio = normalize_split_ratio(split.get("ratio"))
+        except ValueError as exc:
+            raise ValueError("Yahoo split metadata is invalid") from exc
+        yahoo_events.append({"date": split_date, "ratio": ratio})
+
+    calendar = split_calendar if isinstance(split_calendar, dict) else {}
+    events_by_ticker = calendar.get("events_by_ticker")
+    ticker = str(yahoo.get("ticker") or "").upper()
+    raw_nasdaq_events = events_by_ticker.get(ticker, []) if isinstance(events_by_ticker, dict) else []
+    nasdaq_events: list[dict[str, Any]] = raw_nasdaq_events if isinstance(raw_nasdaq_events, list) else []
+    coverage_available = (
+        calendar.get("status") == "available"
+        and isinstance(events_by_ticker, dict)
+        and bool(calendar.get("fetched_at"))
+        and bool(calendar.get("window_start"))
+        and bool(calendar.get("window_end"))
+    )
+    if coverage_available:
+        window_start = str(calendar["window_start"])
+        window_end = str(calendar["window_end"])
+        yahoo_window_events = [event for event in yahoo_events if window_start <= event["date"] <= window_end]
+        yahoo_set = {(event["date"], event["ratio"]) for event in yahoo_window_events}
+        nasdaq_set = {(str(event.get("date")), normalize_split_ratio(event.get("ratio"))) for event in nasdaq_events}
+        agreement_status = "agree" if yahoo_set == nasdaq_set else "disagree"
+    else:
+        yahoo_window_events = []
+        agreement_status = "unavailable"
+
+    all_events = [*yahoo_window_events, *nasdaq_events] if coverage_available else yahoo_events
+    split_dates = sorted({str(event.get("date")) for event in all_events if event.get("date")})
+    sessions_since_latest_split = None
+    if split_dates:
+        latest_split = split_dates[-1]
+        sessions_since_latest_split = sum(1 for bar in bars if str(bar["session_date"]) > latest_split)
+    recent_split = sessions_since_latest_split is not None and sessions_since_latest_split <= 5
+    review_reasons = []
+    if not coverage_available:
+        review_reasons.append("independent split-calendar coverage unavailable")
+    if agreement_status == "disagree":
+        review_reasons.append("Yahoo and Nasdaq split events disagree")
+    if recent_split:
+        review_reasons.append("split occurred within five completed sessions")
+    return {
+        "status": "available" if coverage_available else "unavailable",
+        "provider": "Yahoo chart events + Nasdaq public splits calendar",
+        "fetched_at": calendar.get("fetched_at") or (yahoo.get("source_health") or {}).get("fetched_at"),
+        "window_start": calendar.get("window_start"),
+        "window_end": calendar.get("window_end"),
+        "splits": splits,
+        "nasdaq_splits": nasdaq_events,
+        "dividends": dividends,
+        "agreement_status": agreement_status,
+        "sessions_since_latest_split": sessions_since_latest_split,
+        "review_required": recent_split or (coverage_available and agreement_status == "disagree"),
+        "review_reasons": review_reasons,
+    }
+
+
+def reconcile_verified_daily(
+    yahoo: dict[str, Any],
+    verified: dict[str, Any],
+    split_calendar: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     bars = verified.get("bars") if isinstance(verified, dict) else None
-    if not isinstance(bars, list) or len(bars) < 50:
-        raise ValueError("verified daily history needs at least 50 bars")
+    if not isinstance(bars, list) or len(bars) < VERIFIED_DAILY_MIN_BARS:
+        raise ValueError(f"verified daily history needs at least {VERIFIED_DAILY_MIN_BARS} bars")
     raw_yahoo_health = yahoo.get("source_health")
     yahoo_health: dict[str, Any] = raw_yahoo_health if isinstance(raw_yahoo_health, dict) else {}
     yahoo_price = yahoo.get("price")
@@ -358,26 +438,7 @@ def reconcile_verified_daily(yahoo: dict[str, Any], verified: dict[str, Any]) ->
     ).astimezone(timezone.utc)
     sma20 = mean(closes[-20:])
     sma50 = mean(closes[-50:])
-    raw_corporate_actions = yahoo.get("corporate_actions")
-    corporate_actions: dict[str, Any] = raw_corporate_actions if isinstance(raw_corporate_actions, dict) else {}
-    raw_splits = corporate_actions.get("splits")
-    splits: list[dict[str, Any]] = raw_splits if isinstance(raw_splits, list) else []
-    split_dates = sorted(str(split.get("date")) for split in splits if isinstance(split, dict) and split.get("date"))
-    sessions_since_latest_split = None
-    if split_dates:
-        latest_split = split_dates[-1]
-        sessions_since_latest_split = sum(1 for bar in bars if str(bar["session_date"]) > latest_split)
-    raw_dividends = corporate_actions.get("dividends")
-    dividends: list[dict[str, Any]] = raw_dividends if isinstance(raw_dividends, list) else []
-    corporate_action_health = {
-        "status": "available",
-        "provider": "Yahoo chart events",
-        "fetched_at": (yahoo.get("source_health") or {}).get("fetched_at"),
-        "splits": splits,
-        "dividends": dividends,
-        "sessions_since_latest_split": sessions_since_latest_split,
-        "review_required": sessions_since_latest_split is not None and sessions_since_latest_split <= 5,
-    }
+    corporate_action_health = reconcile_corporate_actions(yahoo, split_calendar, bars)
     rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
     volume = yahoo.get("volume") if live_session else volumes[-1]
     display_avg_volume = yahoo.get("avg_volume") if live_session else avg_volume
@@ -421,6 +482,105 @@ def reconcile_verified_daily(yahoo: dict[str, Any], verified: dict[str, Any]) ->
         "corporate_action_health": corporate_action_health,
     })
     return reconciled
+
+
+def reconcile_limited_history_team_idea(
+    yahoo: dict[str, Any],
+    verified: dict[str, Any],
+    split_calendar: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    bars = verified.get("bars") if isinstance(verified, dict) else None
+    if not isinstance(bars, list) or len(bars) < 2:
+        raise ValueError("limited-history Team Idea needs at least 2 verified daily bars")
+    raw_yahoo_health = yahoo.get("source_health")
+    yahoo_health: dict[str, Any] = raw_yahoo_health if isinstance(raw_yahoo_health, dict) else {}
+    yahoo_price = yahoo.get("price")
+    verified_price = verified.get("price")
+    verified_session = str(verified.get("market_session_date") or bars[-1]["session_date"])
+    raw_yahoo_history = yahoo.get("daily_history")
+    yahoo_history = raw_yahoo_history if isinstance(raw_yahoo_history, list) else []
+    matching_yahoo_bar = next(
+        (row for row in yahoo_history if isinstance(row, dict) and row.get("session_date") == verified_session),
+        None,
+    )
+    if matching_yahoo_bar is None:
+        raise ValueError("cross-source daily session disagreement")
+    yahoo_history_price = matching_yahoo_bar.get("close")
+    if not isinstance(yahoo_history_price, (int, float)) or not isinstance(verified_price, (int, float)) or verified_price <= 0:
+        raise ValueError("cross-source prices are unavailable")
+    divergence = abs(float(yahoo_history_price) - float(verified_price)) / float(verified_price) * 100.0
+    if divergence > 1.0:
+        raise ValueError(f"cross-source price disagreement is {divergence:.3f}%")
+    if not isinstance(yahoo_price, (int, float)) or not math.isfinite(float(yahoo_price)) or float(yahoo_price) <= 0:
+        raise ValueError("current Yahoo quote is unavailable")
+    yahoo_session = str(yahoo_health.get("market_session_date") or "")
+    try:
+        yahoo_session_date = datetime.fromisoformat(yahoo_session).date()
+        verified_session_date = datetime.fromisoformat(verified_session).date()
+    except ValueError as exc:
+        raise ValueError("cross-source market session is invalid") from exc
+    if yahoo_session_date < verified_session_date:
+        raise ValueError("Yahoo quote session predates verified daily history")
+    live_session = yahoo_session_date > verified_session_date
+
+    closes = [float(row["close"]) for row in bars]
+    highs = [float(row["high"]) for row in bars]
+    lows = [float(row["low"]) for row in bars]
+    volumes = [float(row["volume"]) for row in bars]
+    price = float(yahoo_price)
+    previous_close = float(verified_price) if live_session else closes[-2]
+    prior_volumes = volumes[-21:-1]
+    avg_volume = mean(prior_volumes) if prior_volumes else volumes[-1]
+    true_ranges = [
+        max(highs[index] - lows[index], abs(highs[index] - closes[index - 1]), abs(lows[index] - closes[index - 1]))
+        for index in range(1, len(closes))
+    ]
+    session_close = datetime.combine(
+        verified_session_date,
+        datetime_time(16, 0),
+        tzinfo=ZoneInfo("America/New_York"),
+    ).astimezone(timezone.utc)
+    rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
+    volume = yahoo.get("volume") if live_session else volumes[-1]
+    limited = dict(yahoo)
+    limited.pop("daily_history", None)
+    limited.update({
+        "price": price,
+        "prev_close": previous_close,
+        "day_change_pct": (price - previous_close) / previous_close * 100.0,
+        "rel_volume": rel_volume,
+        "volume": volume,
+        "avg_volume": yahoo.get("avg_volume") if live_session else avg_volume,
+        "sma10": None,
+        "sma20": None,
+        "sma50": None,
+        "atr14": None,
+        "hi10": None,
+        "lo10": None,
+        "hi20": None,
+        "lo20": None,
+        "hi60": None,
+        "low_today": yahoo.get("low_today") if live_session else lows[-1],
+        "high_today": yahoo.get("high_today") if live_session else highs[-1],
+        "change_5d_pct": None,
+        "above_20d": None,
+        "above_50d": None,
+        "source_health": {
+            "status": "available",
+            "provider": verified.get("provider", "Nasdaq public historical endpoint"),
+            "fetched_at": verified.get("fetched_at"),
+            "latest_bar_at": session_close.isoformat(),
+            "market_session_date": verified_session,
+            "price": float(verified_price),
+            "bar_count": len(bars),
+            "required_bar_count": VERIFIED_DAILY_MIN_BARS,
+            "history_limited": True,
+            "cross_source_price_divergence_pct": round(divergence, 4),
+        },
+        "quote_source_health": dict(yahoo_health),
+        "corporate_action_health": reconcile_corporate_actions(yahoo, split_calendar, bars),
+    })
+    return limited
 
 
 def nasdaq_asset_class(candidate: dict[str, Any]) -> str:
@@ -1060,6 +1220,105 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
     catalyst = catalyst or {"type": "unknown", "label": "Needs catalyst/news classification", "plain_english": "No catalyst scan was available.", "score": 6, "risk": 2, "durability": "unknown", "confidence": "low", "matched_keywords": [], "secondary": [], "headlines": []}
     intraday = intraday or {"status": "unavailable", "label": "Intraday unavailable", "read": "No 5-minute intraday data available yet.", "timing_delta": -1, "trap_delta": 2}
     event_risk = event_risk or {"type": "unknown", "severity": "unknown", "label": "Event risk not checked", "read": "No calendar/event scan was available.", "swing_allowed": True, "day_allowed": True, "score_delta": 0, "trap_delta": 2}
+    raw_source_health = c.get("source_health")
+    source_health: dict[str, Any] = raw_source_health if isinstance(raw_source_health, dict) else {}
+    if source_health.get("history_limited"):
+        bar_count = source_health.get("bar_count")
+        required_bar_count = source_health.get("required_bar_count")
+        coverage = f"{bar_count} verified daily bars available; {required_bar_count} required for technical analysis"
+        raw_intraday_health = intraday.get("source_health")
+        intraday_health: dict[str, Any] = raw_intraday_health if isinstance(raw_intraday_health, dict) else {"status": "unavailable", "provider": "Yahoo chart endpoint"}
+        raw_corporate_action_health = c.get("corporate_action_health")
+        corporate_action_health: dict[str, Any] = raw_corporate_action_health if isinstance(raw_corporate_action_health, dict) else {"status": "unavailable", "provider": "Yahoo chart events"}
+        return {
+            "ticker": t,
+            "company": COMPANY.get(t, t),
+            "sector": SECTOR_MAP.get(t, "market"),
+            "price": fmt_price(c["price"]),
+            "day": fmt_pct(c["day_change_pct"]),
+            "rel": fmt_rel(c.get("rel_volume")),
+            "setup": "Limited history — newly listed",
+            "candidate_type": "limited_history",
+            "lists": [],
+            "ranks": {},
+            "recLine_seed": "Wait for sufficient verified history",
+            "recClass_seed": "wait",
+            "recText_seed": f"Research only: {coverage}. Quote, news, and intraday context are available, but no technical trade plan is computed.",
+            "catalyst": catalyst.get("label", "Needs catalyst/news classification"),
+            "catalyst_detail": catalyst,
+            "why_seed": f"Newly listed Team Idea with limited history. {coverage}. Catalyst: {catalyst.get('label', 'not classified')}. Intraday: {intraday.get('label', 'not checked')}.",
+            "main_trap": "Do not infer moving averages, support, resistance, or targets from an incomplete history window.",
+            "chart": {
+                "primary": "Limited history — no technical setup classified",
+                "signal": intraday.get("read", "Intraday context is available for observation only."),
+                "entry": "N/A",
+                "stop": "N/A",
+                "rr": "Not computed — insufficient daily history",
+                "timeframe": "Research only; not a day/swing trade candidate",
+            },
+            "trend": [["Today", fmt_pct(c["day_change_pct"]), fmt_rel(c.get("rel_volume"))]],
+            "pattern": {
+                "read": f"Technical pattern classification is unavailable because {coverage}.",
+                "sample": f"{bar_count} verified sessions",
+                "follow": f"Re-evaluate after {required_bar_count} verified sessions",
+                "best": intraday.get("label", "Observe intraday behavior"),
+                "caution": "No daily support, resistance, moving-average, ATR, or target inference is valid yet.",
+            },
+            "plan": {
+                "Buy trigger": "None — insufficient verified history",
+                "Do not buy": f"Until at least {required_bar_count} verified daily bars are available and the full integrity gate passes",
+                "Stop": "N/A",
+                "Target 1": "Not defined",
+                "Target 2": "Not defined",
+                "Sell/trim": "No trade plan",
+                "Invalidation": "Not applicable — research-only candidate",
+                "Risk/reward": "Not computed — insufficient daily history",
+                "Support/resistance": "Not computed — insufficient daily history",
+                "Event risk": f"{event_risk.get('label', 'Not checked')} — {event_risk.get('read', '')}",
+            },
+            "friends": [],
+            "score_inputs": {
+                "trend": 0,
+                "volume": 0,
+                "catalyst": 0,
+                "technical": 0,
+                "risk_reward": 0,
+                "timing": 0,
+                "market_fit": 0,
+                "smart_context": 0,
+                "trap_risk": 0,
+            },
+            "news": news or [],
+            "intraday": intraday,
+            "risk_reward": {
+                "entry": None,
+                "stop": None,
+                "target1": None,
+                "target2": None,
+                "r_to_target1": 0.0,
+                "quality": "Not computed — insufficient daily history",
+            },
+            "event_risk": event_risk,
+            "source_health": {
+                "daily": dict(source_health),
+                "intraday": dict(intraday_health),
+                "final_price": {"status": "unavailable", "provider": "Yahoo chart endpoint"},
+                "news": {
+                    "status": catalyst.get("source_status", "unavailable"),
+                    "provider": "Yahoo search endpoint",
+                    "fetched_at": catalyst.get("source_fetched_at"),
+                },
+                "event_calendar": {
+                    "status": event_risk.get("source_status", "unavailable"),
+                    "provider": event_risk.get("source_provider", "Nasdaq public earnings calendar"),
+                    "fetched_at": event_risk.get("source_fetched_at"),
+                    "requested_dates": list(event_risk.get("source_requested_dates") or []),
+                    "successful_dates": list(event_risk.get("source_successful_dates") or []),
+                    "failed_dates": list(event_risk.get("source_failed_dates") or []),
+                },
+                "corporate_actions": dict(corporate_action_health),
+            },
+        }
     pattern = classify_pattern(c)
     price = c["price"]
     rec = pattern["rec"]
@@ -1231,6 +1490,18 @@ def main() -> int:
         }
         calendar_errors["earnings_window"] = str(calendar_exc)
     calendar_errors.update(earnings_calendar.get("errors") or {})
+    try:
+        split_calendar = fetch_split_window(today_new_york - timedelta(days=14), today_new_york)
+    except Exception as split_calendar_exc:  # noqa: BLE001 - unavailable coverage must block action readiness, not roster publication.
+        split_calendar = {
+            "status": "unavailable",
+            "provider": "Nasdaq public splits calendar",
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "window_start": (today_new_york - timedelta(days=14)).isoformat(),
+            "window_end": today_new_york.isoformat(),
+            "events_by_ticker": {},
+        }
+        calendar_errors["splits_window"] = str(split_calendar_exc)
     seeds = []
     for ticker in scan_universe:
         if ticker.startswith("^"):
@@ -1295,6 +1566,7 @@ def main() -> int:
         if not yahoo_candidate:
             errors[ticker] = "Yahoo discovery candidate missing before verification"
             continue
+        verified_history: dict[str, Any] = {}
         try:
             verified_history = fetch_daily_history(
                 ticker,
@@ -1302,7 +1574,7 @@ def main() -> int:
                 verification_today,
                 asset_class=nasdaq_asset_class(yahoo_candidate),
             )
-            verified_candidate = reconcile_verified_daily(yahoo_candidate, verified_history)
+            verified_candidate = reconcile_verified_daily(yahoo_candidate, verified_history, split_calendar)
             results[ticker] = verified_candidate
             rebuilt = build_seed_candidate(
                 verified_candidate,
@@ -1315,7 +1587,21 @@ def main() -> int:
                 rebuilt = attach_team_idea(rebuilt, seed["team_idea"])
             verified_seeds.append(rebuilt)
         except Exception as verification_exc:  # noqa: BLE001 - failed verification removes the candidate.
-            errors[ticker] = str(verification_exc)
+            if seed.get("team_idea") and str(verification_exc) == f"verified daily history needs at least {VERIFIED_DAILY_MIN_BARS} bars":
+                try:
+                    limited_candidate = reconcile_limited_history_team_idea(yahoo_candidate, verified_history, split_calendar)
+                    rebuilt = build_seed_candidate(
+                        limited_candidate,
+                        seed.get("catalyst_detail"),
+                        seed.get("intraday"),
+                        seed.get("event_risk"),
+                        seed.get("news"),
+                    )
+                    verified_seeds.append(attach_team_idea(rebuilt, seed["team_idea"]))
+                except Exception as limited_exc:  # noqa: BLE001 - invalid limited data still fails closed.
+                    errors[ticker] = str(limited_exc)
+            else:
+                errors[ticker] = str(verification_exc)
         time.sleep(0.08)
 
     # Keep every verified configured Core name, fill only the verified On Deck lane,
@@ -1348,7 +1634,7 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(feed, indent=2) + "\n")
-    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "verification_omitted": verification_omitted, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "news": news_results, "calendar": calendar_results, "intraday": intraday_results, "results": results}, indent=2) + "\n")
+    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "verification_omitted": verification_omitted, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "news": news_results, "calendar": calendar_results, "split_calendar": split_calendar, "intraday": intraday_results, "results": results}, indent=2) + "\n")
     print(json.dumps({"ok": True, "fetched": len(results), "selected": len(seeds), "out": str(args.out), "tickers": [s["ticker"] for s in seeds], "errors": len(errors), "verification_omitted": len(verification_omitted), "calendar_fallbacks": len(calendar_errors)}, indent=2))
     return 0
 

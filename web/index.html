@@ -1191,7 +1191,7 @@ body.operatorBriefOpen{overflow:hidden}
 .discList{display:grid;gap:var(--sp-2)}
 .discRow{border:1px solid var(--line);background:var(--panel2);border-radius:var(--r-md);
   padding:var(--sp-3) var(--sp-4);display:grid;gap:2px}
-.discRow .top{display:flex;justify-content:space-between;gap:var(--sp-3);align-items:baseline}
+.discRow .discTop{display:flex;justify-content:space-between;gap:var(--sp-3);align-items:baseline}
 .discRow b{font-size:var(--fs-body);font-weight:var(--fw-medium)}
 .discRow .amt{color:var(--muted);font-size:var(--fs-support)}
 .discRow .kind{font-size:var(--fs-label);font-weight:var(--fw-medium);letter-spacing:.045em;
@@ -2089,7 +2089,7 @@ function smartMoneyHtml(t,d){
   const pt=(pol.recent_trades||[]).slice(0,4);
   const political = pol.status==='ok'&&pt.length ? `<div class="discList">${pt.map(r=>{
       const buy=/purchase/i.test(r.transaction_type||''), url=r.source_url;
-      return `<div class="discRow"><div class="top"><b>${externalLink(url,cleanPerson(r.person))}</b><span class="kind ${buy?'buy':'sell'}">${esc(r.transaction_type||'')}</span></div><span class="amt">${esc(r.role||'filer')} · ${esc(r.amount_range_label||'range not disclosed')} · filed ${esc(r.filing_date||'-')}</span></div>`}).join('')}</div>
+      return `<div class="discRow"><div class="discTop"><b>${externalLink(url,cleanPerson(r.person))}</b><span class="kind ${buy?'buy':'sell'}">${esc(r.transaction_type||'')}</span></div><span class="amt">${esc(r.role||'filer')} · ${esc(r.amount_range_label||'range not disclosed')} · filed ${esc(r.filing_date||'-')}</span></div>`}).join('')}</div>
       <p class="mutedText" style="margin-top:var(--sp-3)">${esc(pol.trade_count||0)} disclosures · ${esc(pol.purchases||0)} buys · ${esc(pol.sales||0)} sales</p>`
     : `<p class="reasonProse">${esc(pol.signal_read||'No public disclosures loaded for this name.')}</p>`;
 
