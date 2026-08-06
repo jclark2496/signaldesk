@@ -196,6 +196,10 @@ for ticker, d in sorted(data.items()):
     if sid in seen:
         raise SystemExit(f"duplicate snapshot_id {sid}")
     seen.add(sid)
+    daily_health = (d.get("source_health") or {}).get("daily") or {}
+    if daily_health.get("history_limited"):
+        skipped_no_target.append({"ticker": ticker, "reason": "limited verified daily history"})
+        continue
     plan = d.get("plan") or {}
     chart = d.get("chart") or {}
     intraday = d.get("intraday") or {}
