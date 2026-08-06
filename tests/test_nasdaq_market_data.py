@@ -173,6 +173,30 @@ class NasdaqHistoryContractTests(unittest.TestCase):
         self.assertTrue(result["source_health"]["history_limited"])
         self.assertEqual(result["source_health"]["provider"], "Nasdaq public historical endpoint")
         self.assertEqual(result["corporate_action_health"]["status"], "available")
+        for field in ("sma10", "sma20", "sma50", "atr14", "hi10", "lo10", "hi20", "lo20", "hi60", "change_5d_pct", "above_20d", "above_50d"):
+            self.assertIsNone(result[field])
+
+        candidate = universe_scan.build_seed_candidate(result)
+        self.assertEqual(candidate["setup"], "Limited history — newly listed")
+        self.assertEqual(candidate["recClass_seed"], "wait")
+        self.assertEqual(candidate["chart"]["entry"], "N/A")
+        self.assertEqual(candidate["chart"]["stop"], "N/A")
+        self.assertEqual(candidate["risk_reward"]["r_to_target1"], 0.0)
+        self.assertEqual(candidate["score_inputs"]["technical"], 0)
+
+    def test_limited_history_never_publishes_partial_window_technicals(self):
+        for bar_count in (2, 5, 10, 14, 20, 49):
+            with self.subTest(bar_count=bar_count):
+                verified = self.verified_history()
+                verified["bars"] = verified["bars"][-bar_count:]
+                verified["bar_count"] = bar_count
+                result = universe_scan.reconcile_limited_history_team_idea(self.yahoo_chart(), verified, self.split_calendar())
+
+                self.assertIsNone(result["sma10"])
+                self.assertIsNone(result["sma20"])
+                self.assertIsNone(result["sma50"])
+                self.assertIsNone(result["atr14"])
+                self.assertIsNone(result["change_5d_pct"])
 
     def test_limited_history_team_idea_still_requires_cross_source_agreement(self):
         verified = self.verified_history()

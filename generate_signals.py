@@ -310,6 +310,14 @@ def refresh_observed_risk_reward(seed: dict[str, Any], price: float) -> bool:
     return True
 
 
+def has_limited_daily_history(seed: dict[str, Any]) -> bool:
+    source_health = seed.get("source_health")
+    if not isinstance(source_health, dict):
+        return False
+    daily_health = source_health.get("daily")
+    return isinstance(daily_health, dict) and daily_health.get("history_limited") is True
+
+
 def refresh_trade_levels_from_price(seed: dict[str, Any], price: float) -> None:
     """Keep live price enrichment from creating stale mock trade levels.
 
@@ -317,6 +325,8 @@ def refresh_trade_levels_from_price(seed: dict[str, Any], price: float) -> None:
     production-grade entries yet; they are guardrails so the UI stays internally coherent
     until real support/resistance/VWAP modules replace this function.
     """
+    if has_limited_daily_history(seed):
+        return
     refreshed_observed_levels = refresh_observed_risk_reward(seed, price)
     rec_class = seed.get("recClass_seed", "wait")
     setup = str(seed.get("setup", "setup")).lower()
@@ -776,6 +786,18 @@ def norm_component(value: Any, max_value: int = 20) -> float:
 
 
 def score_candidate(seed: dict[str, Any]) -> ScoreResult:
+    if has_limited_daily_history(seed):
+        return ScoreResult(
+            day_score=0,
+            swing_score=0,
+            trap_score=0,
+            visible_score=0,
+            rec_class="wait",
+            rec_line="Wait for sufficient verified history",
+            rec_text=seed.get("recText_seed") or "Research only: insufficient verified daily history for technical guidance.",
+            lists=list(seed.get("lists") or []),
+            ranks=dict(seed.get("ranks") or {}),
+        )
     s = seed.get("score_inputs", {})
     trend = norm_component(s.get("trend"))
     volume = norm_component(s.get("volume"))

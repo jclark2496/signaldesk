@@ -542,7 +542,6 @@ def reconcile_limited_history_team_idea(
     ).astimezone(timezone.utc)
     rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
     volume = yahoo.get("volume") if live_session else volumes[-1]
-    observed_closes = closes[-5:]
     limited = dict(yahoo)
     limited.pop("daily_history", None)
     limited.update({
@@ -552,20 +551,20 @@ def reconcile_limited_history_team_idea(
         "rel_volume": rel_volume,
         "volume": volume,
         "avg_volume": yahoo.get("avg_volume") if live_session else avg_volume,
-        "sma10": mean(closes[-10:]),
-        "sma20": mean(closes[-20:]),
-        "sma50": mean(closes),
-        "atr14": mean(true_ranges) if true_ranges else None,
-        "hi10": max(highs[-10:]),
-        "lo10": min(lows[-10:]),
-        "hi20": max(highs[-20:]),
-        "lo20": min(lows[-20:]),
-        "hi60": max(highs),
+        "sma10": None,
+        "sma20": None,
+        "sma50": None,
+        "atr14": None,
+        "hi10": None,
+        "lo10": None,
+        "hi20": None,
+        "lo20": None,
+        "hi60": None,
         "low_today": yahoo.get("low_today") if live_session else lows[-1],
         "high_today": yahoo.get("high_today") if live_session else highs[-1],
-        "change_5d_pct": (price - observed_closes[0]) / observed_closes[0] * 100.0,
-        "above_20d": price >= mean(closes[-20:]),
-        "above_50d": price >= mean(closes),
+        "change_5d_pct": None,
+        "above_20d": None,
+        "above_50d": None,
         "source_health": {
             "status": "available",
             "provider": verified.get("provider", "Nasdaq public historical endpoint"),
@@ -1221,6 +1220,105 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
     catalyst = catalyst or {"type": "unknown", "label": "Needs catalyst/news classification", "plain_english": "No catalyst scan was available.", "score": 6, "risk": 2, "durability": "unknown", "confidence": "low", "matched_keywords": [], "secondary": [], "headlines": []}
     intraday = intraday or {"status": "unavailable", "label": "Intraday unavailable", "read": "No 5-minute intraday data available yet.", "timing_delta": -1, "trap_delta": 2}
     event_risk = event_risk or {"type": "unknown", "severity": "unknown", "label": "Event risk not checked", "read": "No calendar/event scan was available.", "swing_allowed": True, "day_allowed": True, "score_delta": 0, "trap_delta": 2}
+    raw_source_health = c.get("source_health")
+    source_health: dict[str, Any] = raw_source_health if isinstance(raw_source_health, dict) else {}
+    if source_health.get("history_limited"):
+        bar_count = source_health.get("bar_count")
+        required_bar_count = source_health.get("required_bar_count")
+        coverage = f"{bar_count} verified daily bars available; {required_bar_count} required for technical analysis"
+        raw_intraday_health = intraday.get("source_health")
+        intraday_health: dict[str, Any] = raw_intraday_health if isinstance(raw_intraday_health, dict) else {"status": "unavailable", "provider": "Yahoo chart endpoint"}
+        raw_corporate_action_health = c.get("corporate_action_health")
+        corporate_action_health: dict[str, Any] = raw_corporate_action_health if isinstance(raw_corporate_action_health, dict) else {"status": "unavailable", "provider": "Yahoo chart events"}
+        return {
+            "ticker": t,
+            "company": COMPANY.get(t, t),
+            "sector": SECTOR_MAP.get(t, "market"),
+            "price": fmt_price(c["price"]),
+            "day": fmt_pct(c["day_change_pct"]),
+            "rel": fmt_rel(c.get("rel_volume")),
+            "setup": "Limited history — newly listed",
+            "candidate_type": "limited_history",
+            "lists": [],
+            "ranks": {},
+            "recLine_seed": "Wait for sufficient verified history",
+            "recClass_seed": "wait",
+            "recText_seed": f"Research only: {coverage}. Quote, news, and intraday context are available, but no technical trade plan is computed.",
+            "catalyst": catalyst.get("label", "Needs catalyst/news classification"),
+            "catalyst_detail": catalyst,
+            "why_seed": f"Newly listed Team Idea with limited history. {coverage}. Catalyst: {catalyst.get('label', 'not classified')}. Intraday: {intraday.get('label', 'not checked')}.",
+            "main_trap": "Do not infer moving averages, support, resistance, or targets from an incomplete history window.",
+            "chart": {
+                "primary": "Limited history — no technical setup classified",
+                "signal": intraday.get("read", "Intraday context is available for observation only."),
+                "entry": "N/A",
+                "stop": "N/A",
+                "rr": "Not computed — insufficient daily history",
+                "timeframe": "Research only; not a day/swing trade candidate",
+            },
+            "trend": [["Today", fmt_pct(c["day_change_pct"]), fmt_rel(c.get("rel_volume"))]],
+            "pattern": {
+                "read": f"Technical pattern classification is unavailable because {coverage}.",
+                "sample": f"{bar_count} verified sessions",
+                "follow": f"Re-evaluate after {required_bar_count} verified sessions",
+                "best": intraday.get("label", "Observe intraday behavior"),
+                "caution": "No daily support, resistance, moving-average, ATR, or target inference is valid yet.",
+            },
+            "plan": {
+                "Buy trigger": "None — insufficient verified history",
+                "Do not buy": f"Until at least {required_bar_count} verified daily bars are available and the full integrity gate passes",
+                "Stop": "N/A",
+                "Target 1": "Not defined",
+                "Target 2": "Not defined",
+                "Sell/trim": "No trade plan",
+                "Invalidation": "Not applicable — research-only candidate",
+                "Risk/reward": "Not computed — insufficient daily history",
+                "Support/resistance": "Not computed — insufficient daily history",
+                "Event risk": f"{event_risk.get('label', 'Not checked')} — {event_risk.get('read', '')}",
+            },
+            "friends": [],
+            "score_inputs": {
+                "trend": 0,
+                "volume": 0,
+                "catalyst": 0,
+                "technical": 0,
+                "risk_reward": 0,
+                "timing": 0,
+                "market_fit": 0,
+                "smart_context": 0,
+                "trap_risk": 0,
+            },
+            "news": news or [],
+            "intraday": intraday,
+            "risk_reward": {
+                "entry": None,
+                "stop": None,
+                "target1": None,
+                "target2": None,
+                "r_to_target1": 0.0,
+                "quality": "Not computed — insufficient daily history",
+            },
+            "event_risk": event_risk,
+            "source_health": {
+                "daily": dict(source_health),
+                "intraday": dict(intraday_health),
+                "final_price": {"status": "unavailable", "provider": "Yahoo chart endpoint"},
+                "news": {
+                    "status": catalyst.get("source_status", "unavailable"),
+                    "provider": "Yahoo search endpoint",
+                    "fetched_at": catalyst.get("source_fetched_at"),
+                },
+                "event_calendar": {
+                    "status": event_risk.get("source_status", "unavailable"),
+                    "provider": event_risk.get("source_provider", "Nasdaq public earnings calendar"),
+                    "fetched_at": event_risk.get("source_fetched_at"),
+                    "requested_dates": list(event_risk.get("source_requested_dates") or []),
+                    "successful_dates": list(event_risk.get("source_successful_dates") or []),
+                    "failed_dates": list(event_risk.get("source_failed_dates") or []),
+                },
+                "corporate_actions": dict(corporate_action_health),
+            },
+        }
     pattern = classify_pattern(c)
     price = c["price"]
     rec = pattern["rec"]
