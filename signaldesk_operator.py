@@ -358,6 +358,7 @@ def _compact_pattern_stats(pattern_stats: dict) -> dict:
         "generated_at",
         "target_model_version",
         "sample_warning",
+        "evidence_gate",
         "overall",
         "best_buckets",
         "weak_buckets",

@@ -29,7 +29,7 @@ exec > >(tee "$LOG_COPY") 2>&1
 printf '[%s] Signal Desk VPS refresh starting\n' "$TS"
 printf 'Root: %s\nWeb: %s\nLimit: %s\n' "$ROOT" "$WEB_DIR" "$LIMIT"
 
-python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/update_signal_outcomes.py" "$ROOT/update_pattern_stats.py" "$ROOT/embed_signaldesk_data.py"
+python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/market_data_verification.py" "$ROOT/market_event_calendar.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/update_signal_outcomes.py" "$ROOT/update_pattern_stats.py" "$ROOT/embed_signaldesk_data.py"
 "$ROOT/universe_scan.py" --out "$CANDIDATES" --snapshot "$ROOT/scanner_snapshot.json" --limit "$LIMIT" --team-ideas "$ROOT/team_ideas.json"
 "$ROOT/update_13f_context.py" --seed "$CANDIDATES" --out "$ROOT/institutional_13f_context.json"
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
@@ -92,6 +92,8 @@ for required in [
     "event_risk",
     "risk_reward",
     "quality_gate",
+    "decision",
+    "Plain-English action",
     "catalyst_detail",
     "Ticker workspace",
     "refreshMarketData",
@@ -117,11 +119,24 @@ for ticker, d in data.items():
     for key in ["recLine", "recClass", "score", "list", "plan", "chart", "why"]:
         if key not in d or d[key] in (None, "", []):
             errors.append(f"{ticker}: missing {key}")
+    if d.get("recLine", "").lower().startswith("hold; trim") and d.get("company") != "Team-added idea":
+        errors.append(f"{ticker}: scanner-generated HOLD/TRIM action is not allowed")
     for key in ["intraday", "risk_reward", "event_risk", "catalyst_detail", "quality_gate"]:
         if not d.get(key):
             errors.append(f"{ticker}: missing {key}")
     if d.get("recClass") == "buy" and not d.get("quality_gate", {}).get("active_buy_allowed"):
         errors.append(f"{ticker}: BUY action without passing quality gate")
+    decision = d.get("decision") or {}
+    required_decision = ["action", "entry_rule", "risk_rule", "target_rule", "avoid_rule", "why_selected", "what_to_watch_next", "one_sentence_verdict"]
+    if not decision:
+        errors.append(f"{ticker}: missing decision")
+    else:
+        for key in required_decision:
+            if not decision.get(key):
+                errors.append(f"{ticker}: decision missing {key}")
+        joined_decision = " ".join(str(decision.get(k, "")) for k in required_decision)
+        if "Best effort:" in joined_decision or "score_inputs" in joined_decision:
+            errors.append(f"{ticker}: decision copy is not plain-English enough")
     news_items = d.get("news") or []
     if not news_items:
         warnings.append(f"{ticker}: no news headlines")
@@ -173,6 +188,7 @@ if errors:
 snapshot_log_path.parent.mkdir(parents=True, exist_ok=True)
 records = []
 skipped_no_target = []
+skipped_invalid_target = []
 seen = set()
 for ticker, d in sorted(data.items()):
     generated = feed.get("generated_at") or summary["generated_at"]
@@ -237,14 +253,22 @@ for ticker, d in sorted(data.items()):
         skipped_no_target.append({"ticker": ticker, "reason": target_reason})
         continue
     if target_status != "valid":
-        raise SystemExit(f"{ticker}: refusing invalid v2 snapshot: {target_reason}")
+        skipped_invalid_target.append({"ticker": ticker, "reason": target_reason})
+        continue
     records.append(record)
+if skipped_invalid_target:
+    summary["warnings"].extend(
+        f"{item['ticker']}: skipped invalid v2 snapshot: {item['reason']}"
+        for item in skipped_invalid_target
+    )
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
 with snapshot_log_path.open("a") as f:
     for record in records:
         f.write(json.dumps(record, sort_keys=True) + "\n")
-snapshot_run_path.write_text(json.dumps({"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "records": records}, indent=2) + "\n")
-snapshot_latest_path.write_text(json.dumps({"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "records": records}, indent=2) + "\n")
-print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "snapshot_log": str(snapshot_log_path)}, indent=2))
+snapshot_payload = {"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "records": records}
+snapshot_run_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
+snapshot_latest_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
+print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "snapshot_log": str(snapshot_log_path)}, indent=2))
 PY
 
 if [[ "$LIMIT" == "20" ]]; then

@@ -93,6 +93,29 @@ class RosterContractTests(unittest.TestCase):
         ], ["CORE1"], 0)
         self.assertEqual([row["ticker"] for row in selected], ["CORE1", "TEAM1"])
 
+    def test_verification_shortlist_respects_budget_and_priority(self):
+        rows = [
+            seed("DISC1", 100),
+            seed("DISC2", 90),
+            seed("CORE1", 1),
+            seed("CORE2", 2),
+            seed("TEAM1", 0, team_idea=True),
+        ]
+
+        selected, omitted = self.scan.verification_shortlist(rows, ["CORE1", "CORE2"], 2, budget=4)
+
+        self.assertEqual([row["ticker"] for row in selected], ["CORE1", "CORE2", "TEAM1", "DISC1"])
+        self.assertEqual([row["ticker"] for row in omitted], ["DISC2"])
+
+    def test_verification_shortlist_never_exceeds_hard_budget(self):
+        rows = [seed(f"T{i}", 100 - i, team_idea=i % 4 == 0) for i in range(40)]
+
+        selected, omitted = self.scan.verification_shortlist(rows, ["T1", "T2", "T3"], 20, budget=12)
+
+        self.assertEqual(len(selected), 12)
+        self.assertGreater(len(omitted), 0)
+        self.assertEqual([row["ticker"] for row in selected[:3]], ["T1", "T2", "T3"])
+
     def test_core_persists_while_on_deck_rotates_between_refreshes(self):
         core = ["CORE1", "CORE2"]
         first, _ = self.scan.select_candidates([
@@ -131,6 +154,70 @@ class GeneratedLaneTests(unittest.TestCase):
         self.assertEqual(generated["desk_lane"], "core")
         self.assertIn("core", generated["list"])
         self.assertIn("avoid", generated["list"])
+
+    def test_on_deck_is_watch_only_even_when_the_trade_gate_passes(self):
+        self.assertEqual(
+            self.signals.finalize_list_memberships(["day", "swing"], "on_deck"),
+            ["on_deck"],
+        )
+
+    def test_non_actionable_core_names_remain_trade_candidates(self):
+        self.assertEqual(
+            self.signals.finalize_list_memberships(["day", "swing"], "core"),
+            ["day", "swing", "core"],
+        )
+
+    def test_on_deck_can_still_surface_as_a_trap_warning(self):
+        self.assertEqual(
+            self.signals.finalize_list_memberships(["avoid"], "on_deck"),
+            ["avoid", "on_deck"],
+        )
+
+    def test_candidate_validation_rejects_on_deck_trade_membership(self):
+        candidate = {
+            "company": "Discovery",
+            "score": 70,
+            "recLine": "Wait",
+            "recClass": "wait",
+            "recText": "Watch only",
+            "list": ["on_deck", "day"],
+            "desk_lane": "on_deck",
+            "why": "Discovery",
+            "doNot": "Do not trade yet",
+            "chart": {},
+            "metrics": {},
+            "plan": {"Invalidation": "100", "Buy trigger": "110"},
+            "event_risk": {"severity": "low"},
+            "catalyst_detail": {"type": "guidance", "label": "Guidance", "plain_english": "Guidance", "confidence": "medium"},
+            "quality_gate": {"active_buy_allowed": True},
+        }
+
+        errors = self.signals.validate_candidate("DISC", candidate)
+
+        self.assertTrue(any("On Deck names cannot belong to trade lists" in error for error in errors))
+
+    def test_candidate_validation_allows_non_actionable_trade_candidates(self):
+        candidate = {
+            "company": "Core",
+            "score": 70,
+            "recLine": "Wait",
+            "recClass": "wait",
+            "recText": "Not ready",
+            "list": ["core", "swing"],
+            "desk_lane": "core",
+            "why": "Core coverage",
+            "doNot": "Wait",
+            "chart": {},
+            "metrics": {},
+            "plan": {"Invalidation": "100", "Buy trigger": "110"},
+            "event_risk": {"severity": "low"},
+            "catalyst_detail": {"type": "guidance", "label": "Guidance", "plain_english": "Guidance", "confidence": "medium"},
+            "quality_gate": {"active_buy_allowed": False},
+        }
+
+        errors = self.signals.validate_candidate("CORE", candidate)
+
+        self.assertFalse(any("trade list membership requires" in error for error in errors))
 
     def test_core_lane_is_ranked_and_selected_as_default(self):
         data = {

@@ -14,11 +14,14 @@ import re
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from statistics import mean
 from typing import Any
+from zoneinfo import ZoneInfo
 
+from market_event_calendar import fetch_earnings_window, ticker_calendar
+from market_data_verification import fetch_daily_history
 from target_integrity import TARGET_MODEL_VERSION
 
 ROOT = Path(__file__).resolve().parent
@@ -26,7 +29,8 @@ DEFAULT_OUT = ROOT / "candidate_universe.json"
 DEFAULT_SNAPSHOT = ROOT / "universe_scan_snapshot.json"
 DEFAULT_TEAM_IDEAS = ROOT / "team_ideas.json"
 DEFAULT_DESK_ROSTER = ROOT / "desk_roster.json"
-TEAM_IDEA_TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
+TEAM_IDEA_TICKER = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+NASDAQ_CANDIDATE_VERIFICATION_BUDGET = 22
 
 STARTER_UNIVERSE = [
     # Mega / liquid tech
@@ -166,6 +170,24 @@ def select_candidates(seeds: list[dict[str, Any]], core_tickers: list[str], on_d
     return list(selected_by_ticker.values()), requested
 
 
+def verification_shortlist(
+    seeds: list[dict[str, Any]],
+    core_tickers: list[str],
+    discovery_limit: int,
+    *,
+    budget: int = 30,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Prioritize Core, then Team Ideas, then discovery within a hard request budget."""
+    if budget < 1:
+        return [], list(seeds)
+    preliminary, _requested = select_candidates(seeds, core_tickers, discovery_limit)
+    core = [row for row in preliminary if row.get("desk_lane") == "core"]
+    team = [row for row in preliminary if row.get("team_idea") and row.get("desk_lane") != "core"]
+    discovery = [row for row in preliminary if row not in core and row not in team]
+    ordered = [*core, *team, *discovery]
+    return ordered[:budget], ordered[budget:]
+
+
 def fmt_price(x: float | None) -> str:
     return "-" if x is None or not math.isfinite(x) else f"{x:.2f}"
 
@@ -180,7 +202,7 @@ def fmt_rel(x: float | None) -> str:
 
 def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     sym = urllib.parse.quote(ticker)
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=3mo&interval=1d"
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=3mo&interval=1d&events=div%2Csplits"
     req = urllib.request.Request(url, headers={"User-Agent": "SignalDeskPrototype/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as res:
         payload = json.loads(res.read().decode("utf-8"))
@@ -189,17 +211,21 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
         raise ValueError("no chart result")
     meta = result.get("meta", {})
     q = (result.get("indicators", {}).get("quote") or [{}])[0]
+    timestamps = result.get("timestamp", []) or []
     closes = [float(x) if isinstance(x, (int, float)) else None for x in q.get("close", [])]
     highs = [float(x) if isinstance(x, (int, float)) else None for x in q.get("high", [])]
     lows = [float(x) if isinstance(x, (int, float)) else None for x in q.get("low", [])]
     volumes = [float(x) if isinstance(x, (int, float)) else None for x in q.get("volume", [])]
-    rows = [(c,h,l,v) for c,h,l,v in zip(closes, highs, lows, volumes) if c and h and l and v]
+    rows = [(int(ts), c, h, l, v) for ts, c, h, l, v in zip(timestamps, closes, highs, lows, volumes) if isinstance(ts, (int, float)) and c and h and l and v]
     if len(rows) < 25:
         raise ValueError("not enough daily bars")
-    closes = [r[0] for r in rows]
-    highs = [r[1] for r in rows]
-    lows = [r[2] for r in rows]
-    volumes = [r[3] for r in rows]
+    latest_bar_at = datetime.fromtimestamp(rows[-1][0], tz=timezone.utc)
+    quote_timestamp = meta.get("regularMarketTime")
+    quote_at = datetime.fromtimestamp(int(quote_timestamp), tz=timezone.utc) if isinstance(quote_timestamp, (int, float)) else latest_bar_at
+    closes = [r[1] for r in rows]
+    highs = [r[2] for r in rows]
+    lows = [r[3] for r in rows]
+    volumes = [r[4] for r in rows]
     price = float(meta.get("regularMarketPrice") or closes[-1])
     prev = closes[-2]
     avg_vol = mean(volumes[-21:-1]) if len(volumes) >= 22 else mean(volumes[:-1])
@@ -216,8 +242,34 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     hi20 = max(highs[-20:])
     lo20 = min(lows[-20:])
     hi60 = max(highs[-60:]) if len(highs) >= 60 else max(highs)
+    fetched_at = datetime.now(timezone.utc)
+    raw_events = result.get("events") or {}
+    splits = [
+        {
+            "date": datetime.fromtimestamp(int(event["date"]), tz=timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "ratio": str(event.get("splitRatio") or f"{event.get('numerator')}:{event.get('denominator')}"),
+        }
+        for event in (raw_events.get("splits") or {}).values()
+        if isinstance(event, dict) and isinstance(event.get("date"), (int, float))
+    ]
+    dividends = [
+        {
+            "date": datetime.fromtimestamp(int(event["date"]), tz=timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "amount": event.get("amount"),
+        }
+        for event in (raw_events.get("dividends") or {}).values()
+        if isinstance(event, dict) and isinstance(event.get("date"), (int, float))
+    ]
     return {
         "ticker": ticker,
+        "instrument_type": str(meta.get("instrumentType") or "").upper(),
+        "daily_history": [
+            {
+                "session_date": datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+                "close": close,
+            }
+            for ts, close, _high, _low, _volume in rows[-5:]
+        ],
         "price": price,
         "prev_close": prev,
         "day_change_pct": (price - prev) / prev * 100,
@@ -238,7 +290,154 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
         "change_5d_pct": (price - closes[-6]) / closes[-6] * 100 if len(closes) >= 6 and closes[-6] else None,
         "above_20d": price >= sma20,
         "above_50d": price >= sma50,
+        "corporate_actions": {"splits": splits, "dividends": dividends},
+        "source_health": {
+            "status": "available",
+            "provider": "Yahoo chart endpoint",
+            "fetched_at": fetched_at.isoformat(),
+            "latest_quote_at": quote_at.isoformat(),
+            "latest_history_bar_at": latest_bar_at.isoformat(),
+            "market_session_date": quote_at.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "history_session_date": latest_bar_at.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "price": price,
+        },
     }
+
+
+def reconcile_verified_daily(yahoo: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
+    bars = verified.get("bars") if isinstance(verified, dict) else None
+    if not isinstance(bars, list) or len(bars) < 50:
+        raise ValueError("verified daily history needs at least 50 bars")
+    raw_yahoo_health = yahoo.get("source_health")
+    yahoo_health: dict[str, Any] = raw_yahoo_health if isinstance(raw_yahoo_health, dict) else {}
+    yahoo_price = yahoo.get("price")
+    verified_price = verified.get("price")
+    verified_session = str(verified.get("market_session_date") or bars[-1]["session_date"])
+    raw_yahoo_history = yahoo.get("daily_history")
+    yahoo_history = raw_yahoo_history if isinstance(raw_yahoo_history, list) else []
+    matching_yahoo_bar = next(
+        (row for row in yahoo_history if isinstance(row, dict) and row.get("session_date") == verified_session),
+        None,
+    )
+    if matching_yahoo_bar is None:
+        raise ValueError("cross-source daily session disagreement")
+    yahoo_history_price = matching_yahoo_bar.get("close")
+    if not isinstance(yahoo_history_price, (int, float)) or not isinstance(verified_price, (int, float)) or verified_price <= 0:
+        raise ValueError("cross-source prices are unavailable")
+    divergence = abs(float(yahoo_history_price) - float(verified_price)) / float(verified_price) * 100.0
+    if divergence > 1.0:
+        raise ValueError(f"cross-source price disagreement is {divergence:.3f}%")
+    if not isinstance(yahoo_price, (int, float)) or not math.isfinite(float(yahoo_price)) or float(yahoo_price) <= 0:
+        raise ValueError("current Yahoo quote is unavailable")
+    yahoo_session = str(yahoo_health.get("market_session_date") or "")
+    try:
+        yahoo_session_date = datetime.fromisoformat(yahoo_session).date()
+        verified_session_date = datetime.fromisoformat(verified_session).date()
+    except ValueError as exc:
+        raise ValueError("cross-source market session is invalid") from exc
+    if yahoo_session_date < verified_session_date:
+        raise ValueError("Yahoo quote session predates verified daily history")
+    live_session = yahoo_session_date > verified_session_date
+
+    closes = [float(row["close"]) for row in bars]
+    highs = [float(row["high"]) for row in bars]
+    lows = [float(row["low"]) for row in bars]
+    volumes = [float(row["volume"]) for row in bars]
+    price = float(yahoo_price)
+    previous_close = float(verified_price) if live_session else closes[-2]
+    avg_volume = mean(volumes[-21:-1])
+    true_ranges = [
+        max(highs[index] - lows[index], abs(highs[index] - closes[index - 1]), abs(lows[index] - closes[index - 1]))
+        for index in range(1, len(closes))
+    ]
+    session_date = verified_session
+    session_close = datetime.combine(
+        datetime.fromisoformat(session_date).date(),
+        datetime_time(16, 0),
+        tzinfo=ZoneInfo("America/New_York"),
+    ).astimezone(timezone.utc)
+    sma20 = mean(closes[-20:])
+    sma50 = mean(closes[-50:])
+    raw_corporate_actions = yahoo.get("corporate_actions")
+    corporate_actions: dict[str, Any] = raw_corporate_actions if isinstance(raw_corporate_actions, dict) else {}
+    raw_splits = corporate_actions.get("splits")
+    splits: list[dict[str, Any]] = raw_splits if isinstance(raw_splits, list) else []
+    split_dates = sorted(str(split.get("date")) for split in splits if isinstance(split, dict) and split.get("date"))
+    sessions_since_latest_split = None
+    if split_dates:
+        latest_split = split_dates[-1]
+        sessions_since_latest_split = sum(1 for bar in bars if str(bar["session_date"]) > latest_split)
+    raw_dividends = corporate_actions.get("dividends")
+    dividends: list[dict[str, Any]] = raw_dividends if isinstance(raw_dividends, list) else []
+    corporate_action_health = {
+        "status": "available",
+        "provider": "Yahoo chart events",
+        "fetched_at": (yahoo.get("source_health") or {}).get("fetched_at"),
+        "splits": splits,
+        "dividends": dividends,
+        "sessions_since_latest_split": sessions_since_latest_split,
+        "review_required": sessions_since_latest_split is not None and sessions_since_latest_split <= 5,
+    }
+    rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
+    volume = yahoo.get("volume") if live_session else volumes[-1]
+    display_avg_volume = yahoo.get("avg_volume") if live_session else avg_volume
+    low_today = yahoo.get("low_today") if live_session else lows[-1]
+    high_today = yahoo.get("high_today") if live_session else highs[-1]
+    change_5d_base = closes[-5] if live_session else closes[-6]
+    reconciled = dict(yahoo)
+    reconciled.pop("daily_history", None)
+    reconciled.update({
+        "price": price,
+        "prev_close": previous_close,
+        "day_change_pct": (price - previous_close) / previous_close * 100.0,
+        "rel_volume": rel_volume,
+        "volume": volume,
+        "avg_volume": display_avg_volume,
+        "sma10": mean(closes[-10:]),
+        "sma20": sma20,
+        "sma50": sma50,
+        "atr14": mean(true_ranges[-14:]),
+        "hi10": max(highs[-10:]),
+        "lo10": min(lows[-10:]),
+        "hi20": max(highs[-20:]),
+        "lo20": min(lows[-20:]),
+        "hi60": max(highs[-60:]),
+        "low_today": low_today,
+        "high_today": high_today,
+        "change_5d_pct": (price - change_5d_base) / change_5d_base * 100.0,
+        "above_20d": price >= sma20,
+        "above_50d": price >= sma50,
+        "source_health": {
+            "status": "available",
+            "provider": verified.get("provider", "Nasdaq public historical endpoint"),
+            "fetched_at": verified.get("fetched_at"),
+            "latest_bar_at": session_close.isoformat(),
+            "market_session_date": session_date,
+            "price": float(verified_price),
+            "bar_count": len(bars),
+            "cross_source_price_divergence_pct": round(divergence, 4),
+        },
+        "quote_source_health": dict(yahoo.get("source_health") or {}),
+        "corporate_action_health": corporate_action_health,
+    })
+    return reconciled
+
+
+def nasdaq_asset_class(candidate: dict[str, Any]) -> str:
+    return "etf" if str(candidate.get("instrument_type") or "").upper() == "ETF" else "stocks"
+
+
+def fetch_verified_chart(ticker: str, timeout: float = 12.0) -> dict[str, Any]:
+    yahoo = fetch_chart(ticker, timeout=min(timeout, 8.0))
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    verified = fetch_daily_history(
+        ticker,
+        today - timedelta(days=120),
+        today,
+        timeout=timeout,
+        asset_class=nasdaq_asset_class(yahoo),
+    )
+    return reconcile_verified_daily(yahoo, verified)
 
 
 def fetch_intraday(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
@@ -251,6 +450,7 @@ def fetch_intraday(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     if not result:
         raise ValueError("no intraday result")
     q = (result.get("indicators", {}).get("quote") or [{}])[0]
+    meta = result.get("meta", {})
     timestamps = result.get("timestamp", []) or []
     rows = []
     cumulative_vwap_num = 0.0
@@ -317,6 +517,17 @@ def fetch_intraday(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
         }
         for ts, o, c, h, l, _v, vw in rows[-96:]
     ]
+    fetched_at = datetime.now(timezone.utc)
+    regular_period = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
+    regular_start = datetime.fromtimestamp(regular_period["start"], tz=timezone.utc) if isinstance(regular_period.get("start"), (int, float)) else None
+    regular_end = datetime.fromtimestamp(regular_period["end"], tz=timezone.utc) if isinstance(regular_period.get("end"), (int, float)) else None
+    latest_bar_at = datetime.fromtimestamp(rows[-1][0], tz=timezone.utc)
+    if regular_start and regular_end and regular_start <= fetched_at < regular_end:
+        session_state = "regular_open"
+    elif regular_start and latest_bar_at.astimezone(ZoneInfo("America/New_York")).date() < regular_start.astimezone(ZoneInfo("America/New_York")).date():
+        session_state = "closed_after_session"
+    else:
+        session_state = "regular_closed"
     return {
         "status": status,
         "label": bias,
@@ -332,6 +543,17 @@ def fetch_intraday(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
         "bars": len(rows),
         "series": series,
         "series_source": "Yahoo 5m intraday bars",
+        "source_health": {
+            "status": "available",
+            "provider": "Yahoo chart endpoint",
+            "fetched_at": fetched_at.isoformat(),
+            "latest_bar_at": latest_bar_at.isoformat(),
+            "market_session_date": latest_bar_at.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "session_state": session_state,
+            "regular_session_start_at": regular_start.isoformat() if regular_start else None,
+            "regular_session_end_at": regular_end.isoformat() if regular_end else None,
+            "price": price,
+        },
     }
 
 
@@ -939,6 +1161,25 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
             for key in ["price", "atr14", "lo10", "lo20", "sma20", "hi10", "hi20", "hi60"]
         },
         "event_risk": event_risk,
+        "source_health": {
+            "daily": dict(c.get("source_health") or {"status": "unavailable", "provider": "Yahoo chart endpoint"}),
+            "intraday": dict(intraday.get("source_health") or {"status": "unavailable", "provider": "Yahoo chart endpoint"}),
+            "final_price": {"status": "unavailable", "provider": "Yahoo chart endpoint"},
+            "news": {
+                "status": catalyst.get("source_status", "unavailable"),
+                "provider": "Yahoo search endpoint",
+                "fetched_at": catalyst.get("source_fetched_at"),
+            },
+            "event_calendar": {
+                "status": event_risk.get("source_status", "unavailable"),
+                "provider": event_risk.get("source_provider", "Nasdaq public earnings calendar"),
+                "fetched_at": event_risk.get("source_fetched_at"),
+                "requested_dates": list(event_risk.get("source_requested_dates") or []),
+                "successful_dates": list(event_risk.get("source_successful_dates") or []),
+                "failed_dates": list(event_risk.get("source_failed_dates") or []),
+            },
+            "corporate_actions": dict(c.get("corporate_action_health") or {"status": "unavailable", "provider": "Yahoo chart events"}),
+        },
     }
 
 
@@ -977,6 +1218,19 @@ def main() -> int:
     calendar_results: dict[str, Any] = {}
     calendar_errors: dict[str, str] = {}
     errors: dict[str, str] = {}
+    verification_omitted: list[str] = []
+    today_new_york = datetime.now(ZoneInfo("America/New_York")).date()
+    try:
+        earnings_calendar = fetch_earnings_window(today_new_york, today_new_york + timedelta(days=14))
+    except Exception as calendar_exc:  # noqa: BLE001 - source failure must fail closed per candidate.
+        earnings_calendar = {
+            "status": "unavailable",
+            "provider": "Nasdaq public earnings calendar",
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "events_by_ticker": {},
+        }
+        calendar_errors["earnings_window"] = str(calendar_exc)
+    calendar_errors.update(earnings_calendar.get("errors") or {})
     seeds = []
     for ticker in scan_universe:
         if ticker.startswith("^"):
@@ -990,21 +1244,25 @@ def main() -> int:
                 news = fetch_news(ticker)
                 news_results[ticker] = news
                 catalyst = classify_catalyst(ticker, [item for item in news if item.get("relevance") != "broad"])
+                catalyst["source_status"] = "available"
+                catalyst["source_fetched_at"] = datetime.now(timezone.utc).isoformat()
             except Exception as news_exc:  # noqa: BLE001
-                catalyst = {"label": "News unavailable", "score": 5, "risk": 2, "headlines": []}
+                catalyst = {"label": "News unavailable", "score": 5, "risk": 2, "headlines": [], "source_status": "unavailable"}
                 errors[f"{ticker}:news"] = str(news_exc)
-            try:
-                calendar = fetch_calendar_events(ticker)
-                calendar_results[ticker] = calendar
-            except Exception as calendar_exc:  # noqa: BLE001
-                calendar = {}
-                calendar_errors[ticker] = str(calendar_exc)
+            calendar = ticker_calendar(earnings_calendar, ticker)
+            calendar_results[ticker] = calendar
             event_risk = classify_event_risk(ticker, catalyst, calendar)
+            event_risk["source_status"] = earnings_calendar.get("status", "unavailable")
+            event_risk["source_provider"] = earnings_calendar.get("provider", "Nasdaq public earnings calendar")
+            event_risk["source_fetched_at"] = earnings_calendar.get("fetched_at")
+            event_risk["source_requested_dates"] = earnings_calendar.get("requested_dates", [])
+            event_risk["source_successful_dates"] = earnings_calendar.get("successful_dates", [])
+            event_risk["source_failed_dates"] = earnings_calendar.get("failed_dates", [])
             try:
                 intraday = fetch_intraday(ticker)
                 intraday_results[ticker] = intraday
             except Exception as intraday_exc:  # noqa: BLE001
-                intraday = {"status": "unavailable", "label": "Intraday unavailable", "read": "No 5-minute intraday data available yet.", "timing_delta": -1, "trap_delta": 2}
+                intraday = {"status": "unavailable", "label": "Intraday unavailable", "read": "No 5-minute intraday data available yet.", "timing_delta": -1, "trap_delta": 2, "source_health": {"status": "unavailable", "provider": "Yahoo chart endpoint"}}
                 errors[f"{ticker}:intraday"] = str(intraday_exc)
             # Keep broad liquid candidates that are moving, trading above avg volume, or structurally interesting.
             # Team Ideas are protected requests: analyze them even when they miss the broad discovery filter.
@@ -1018,8 +1276,51 @@ def main() -> int:
             errors[ticker] = str(exc)
         time.sleep(0.08)
 
-    # Keep every configured Core name, fill only the On Deck discovery lane, then append Team Ideas.
-    seeds, requested = select_candidates(seeds, core_tickers, on_deck_limit)
+    # Broad discovery stays cheap. Verify a wider shortlist with the independent
+    # completed-session source, rebuild its technicals, then choose final On Deck.
+    preliminary_limit = max(15, on_deck_limit * 3)
+    preliminary, omitted_from_verification = verification_shortlist(
+        seeds,
+        core_tickers,
+        preliminary_limit,
+        budget=NASDAQ_CANDIDATE_VERIFICATION_BUDGET,
+    )
+    for omitted in omitted_from_verification:
+        verification_omitted.append(omitted["ticker"])
+    verified_seeds: list[dict[str, Any]] = []
+    verification_today = datetime.now(ZoneInfo("America/New_York")).date()
+    for seed in preliminary:
+        ticker = seed["ticker"].upper()
+        yahoo_candidate = results.get(ticker)
+        if not yahoo_candidate:
+            errors[ticker] = "Yahoo discovery candidate missing before verification"
+            continue
+        try:
+            verified_history = fetch_daily_history(
+                ticker,
+                verification_today - timedelta(days=120),
+                verification_today,
+                asset_class=nasdaq_asset_class(yahoo_candidate),
+            )
+            verified_candidate = reconcile_verified_daily(yahoo_candidate, verified_history)
+            results[ticker] = verified_candidate
+            rebuilt = build_seed_candidate(
+                verified_candidate,
+                seed.get("catalyst_detail"),
+                seed.get("intraday"),
+                seed.get("event_risk"),
+                seed.get("news"),
+            )
+            if seed.get("team_idea"):
+                rebuilt = attach_team_idea(rebuilt, seed["team_idea"])
+            verified_seeds.append(rebuilt)
+        except Exception as verification_exc:  # noqa: BLE001 - failed verification removes the candidate.
+            errors[ticker] = str(verification_exc)
+        time.sleep(0.08)
+
+    # Keep every verified configured Core name, fill only the verified On Deck lane,
+    # then append verified Team Ideas.
+    seeds, requested = select_candidates(verified_seeds, core_tickers, on_deck_limit)
     selected_tickers = {seed["ticker"] for seed in seeds}
     feed = {
         "version": "scan-v1",
@@ -1047,8 +1348,8 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(feed, indent=2) + "\n")
-    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "news": news_results, "calendar": calendar_results, "intraday": intraday_results, "results": results}, indent=2) + "\n")
-    print(json.dumps({"ok": True, "fetched": len(results), "selected": len(seeds), "out": str(args.out), "tickers": [s["ticker"] for s in seeds], "errors": len(errors), "calendar_fallbacks": len(calendar_errors)}, indent=2))
+    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "verification_omitted": verification_omitted, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "news": news_results, "calendar": calendar_results, "intraday": intraday_results, "results": results}, indent=2) + "\n")
+    print(json.dumps({"ok": True, "fetched": len(results), "selected": len(seeds), "out": str(args.out), "tickers": [s["ticker"] for s in seeds], "errors": len(errors), "verification_omitted": len(verification_omitted), "calendar_fallbacks": len(calendar_errors)}, indent=2))
     return 0
 
 

@@ -41,6 +41,12 @@ class PersistentRosterSourceTests(unittest.TestCase):
         self.assertIn("d.desk_lane==='core'", self.html)
         self.assertIn("d.desk_lane==='on_deck'", self.html)
 
+    def test_on_deck_and_trade_tab_copy_distinguish_candidates_from_readiness(self):
+        self.assertIn("Five rotating discoveries to monitor, not trade", self.html)
+        self.assertIn("Candidates may still be waiting for a trigger", self.html)
+        self.assertIn("No day-trade candidates right now.", self.html)
+        self.assertIn("No swing-trade candidates right now.", self.html)
+
     def test_missing_core_coverage_is_actionable(self):
         self.assertIn("Core coverage incomplete", self.html)
         self.assertIn("feed?.desk_roster?.missing_core", self.html)
@@ -81,6 +87,39 @@ class PersistentRosterBrowserTests(unittest.TestCase):
             page.locator("#rankList .sym").evaluate_all("nodes => nodes.map(node => node.firstChild.textContent.trim())"),
             page.evaluate("Object.entries(data).filter(([, row]) => row.desk_lane === 'on_deck').map(([ticker]) => ticker)"),
         )
+        page.close()
+
+    def test_trade_tabs_never_show_on_deck_but_keep_wait_candidates(self):
+        page = self.browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.goto(self.base, wait_until="domcontentloaded")
+        page.locator("#rankList").wait_for(state="visible")
+
+        for mode, empty_copy in [
+            ("day", "No day-trade candidates right now."),
+            ("swing", "No swing-trade candidates right now."),
+        ]:
+            with self.subTest(mode=mode):
+                page.locator(f'[data-list="{mode}"]').click()
+                violations = page.evaluate(
+                    """kind => items(kind)
+                      .filter(([, row]) => row.desk_lane === 'on_deck')
+                      .map(([ticker]) => ticker)""",
+                    mode,
+                )
+                self.assertEqual(violations, [])
+                self.assertEqual(page.locator("#rankList .deskLaneBadge.onDeck").count(), 0)
+                source_candidates = page.evaluate(
+                    "kind => Object.values(data).filter(row => row.list?.includes(kind) && row.desk_lane !== 'on_deck').length",
+                    mode,
+                )
+                self.assertEqual(page.locator("#rankList .rowWrap").count(), source_candidates)
+                if page.locator("#rankList .rowWrap").count() == 0:
+                    text = page.locator("#rankList").inner_text()
+                    self.assertTrue(
+                        empty_copy in text or "Active trade guidance is hidden" in text,
+                        text,
+                    )
+
         page.close()
 
 

@@ -137,14 +137,16 @@ class RiskRewardIntegrityTests(unittest.TestCase):
         self.assertEqual(status, "invalid")
         self.assertIn("exists above entry", reason)
 
-    def test_refresh_scripts_skip_only_unavailable_targets(self):
+    def test_refresh_scripts_quarantine_unusable_snapshot_targets(self):
         for name in ["run_signal_desk_refresh.sh", "run_signal_desk_refresh_vps.sh"]:
             script = (ROOT / name).read_text()
             with self.subTest(name=name):
                 self.assertIn("classify_observed_target", script)
                 self.assertIn('target_status == "unavailable"', script)
                 self.assertIn("skipped_no_target", script)
-                self.assertIn("refusing invalid v2 snapshot", script)
+                self.assertIn("skipped_invalid_target", script)
+                self.assertIn("skipped invalid v2 snapshot", script)
+                self.assertNotIn('raise SystemExit(f"{ticker}: refusing invalid v2 snapshot', script)
 
     def test_live_price_refresh_recalculates_crossed_resistance(self):
         seed = {
@@ -164,6 +166,36 @@ class RiskRewardIntegrityTests(unittest.TestCase):
         self.assertGreater(float(rr["target1"]), 100.9)
         self.assertEqual(seed["plan"]["Target 1"], rr["target1"])
         self.assertEqual(seed["chart"]["entry"], rr["entry"])
+
+    def test_session_mismatched_quote_does_not_refresh_price_or_trade_levels(self):
+        seed = {
+            "ticker": "TEST",
+            "price": "100.00",
+            "recClass_seed": "wait",
+            "setup": "Reclaim / gap-and-hold",
+            "risk_reward_input": self.candidate(),
+            "risk_reward": self.scan.calculate_risk_reward(self.candidate(), "wait", "Reclaim / gap-and-hold", self.intraday()),
+            "intraday": self.intraday(),
+            "plan": {},
+            "chart": {},
+        }
+        original_entry = seed["risk_reward"]["entry"]
+        mismatched = {
+            "price": 120.0,
+            "market_session_date": "2026-08-06",
+            "history_session_date": "2026-08-05",
+            "history_current": False,
+            "provider": "Yahoo chart endpoint",
+            "fetched_at": "2026-08-06T13:00:00+00:00",
+        }
+
+        with mock.patch.object(self.signals, "fetch_yahoo_price_volume", return_value=mismatched):
+            enriched = self.signals.enrich_seeds_with_price_volume({"candidates": [seed]})
+
+        result = enriched["candidates"][0]
+        self.assertEqual(result["price"], "100.00")
+        self.assertEqual(result["risk_reward"]["entry"], original_entry)
+        self.assertEqual(result["source_health"]["final_price"]["market_session_date"], "2026-08-06")
 
     def test_forged_r_multiple_cannot_authorize_buy(self):
         rr = self.scan.calculate_risk_reward(

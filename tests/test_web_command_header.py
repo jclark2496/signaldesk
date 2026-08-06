@@ -101,6 +101,40 @@ class CommandHeaderBrowserTests(unittest.TestCase):
         self.assertLessEqual(dimensions["scrollWidth"], dimensions["width"])
         page.close()
 
+    def test_workspace_uses_major_surface_elevation_without_lifting_nested_cards(self):
+        page = self.open_first_ticker()
+        styles = page.evaluate(
+            """() => {
+              const style = selector => getComputedStyle(document.querySelector(selector));
+              return {
+                headerShadow: style('.tickerHead').boxShadow,
+                tabsShadow: style('.tickerTabs').boxShadow,
+                tabsSurface: style('.tickerTabs').backgroundColor,
+                railShadow: style('.deskRail .railCard').boxShadow,
+                panelShadow: style('.tabPanel.active .decisionPanel').boxShadow,
+                nestedCardShadow: style('.tabPanel.active .decisionPanel .sdCard').boxShadow,
+              };
+            }"""
+        )
+        self.assertNotEqual(styles["headerShadow"], "none")
+        self.assertNotEqual(styles["tabsShadow"], "none")
+        self.assertNotEqual(styles["railShadow"], "none")
+        self.assertNotEqual(styles["panelShadow"], "none")
+        self.assertEqual(styles["nestedCardShadow"], "none")
+        self.assertEqual(styles["tabsSurface"], "rgb(246, 249, 252)")
+
+        page.locator("#themeBtn").click()
+        dark_shadows = page.evaluate(
+            """() => ({
+              header: getComputedStyle(document.querySelector('.tickerHead')).boxShadow,
+              tabs: getComputedStyle(document.querySelector('.tickerTabs')).boxShadow,
+              rail: getComputedStyle(document.querySelector('.deskRail .railCard')).boxShadow,
+              panel: getComputedStyle(document.querySelector('.tabPanel.active .decisionPanel')).boxShadow,
+            })"""
+        )
+        self.assertEqual(set(dark_shadows.values()), {"none"})
+        page.close()
+
 
 if __name__ == "__main__":
     unittest.main()

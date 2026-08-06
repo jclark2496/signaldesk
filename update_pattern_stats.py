@@ -30,6 +30,11 @@ FAIL_LABELS = {"stopped_out"}
 PENDING_LABELS = {"open_pending", "triggered_open_window"}
 AMBIG_LABELS = {"ambiguous_same_day_touch"}
 COMPLETED_LABELS = SUCCESS_LABELS | FAIL_LABELS | {"never_triggered"} | AMBIG_LABELS
+DIRECTIONAL_MIN_COMPLETED = 20
+DIRECTIONAL_MIN_R = 20
+CALIBRATED_MIN_COMPLETED = 50
+CALIBRATED_MIN_R = 30
+CALIBRATED_MIN_SIGNAL_DATES = 20
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -55,6 +60,17 @@ def pct(n: int, d: int) -> float | None:
 def avg(values: list[Any]) -> float | None:
     nums = [float(v) for v in values if isinstance(v, (int, float))]
     return round(mean(nums), 2) if nums else None
+
+
+def realized_r(row: dict[str, Any]) -> float | None:
+    label = row.get("outcome_label")
+    if label == "stopped_out":
+        return -1.0
+    field = "r_to_target2" if label == "target2_hit" else "r_to_target1" if label == "target1_hit" else None
+    value = row.get(field) if field else None
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+        return None
+    return float(value)
 
 
 def setup_bucket(text: str | None) -> str:
@@ -124,6 +140,33 @@ def bucket_summary(name: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     never = sum(1 for r in completed if r.get("outcome_label") == "never_triggered")
     ambiguous = sum(1 for r in completed if r.get("outcome_label") in AMBIG_LABELS)
     pending = sum(1 for r in rows if r.get("outcome_label") in PENDING_LABELS)
+    r_rows = [(r, realized_r(r)) for r in rows]
+    r_rows = [(r, value) for r, value in r_rows if value is not None]
+    r_values = [value for _r, value in r_rows]
+    avg_r = avg(r_values)
+    distinct_signal_dates = len({
+        str(row.get("generated_at"))[:10]
+        for row in completed
+        if len(str(row.get("generated_at") or "")) >= 10
+    })
+    if len(r_values) < 20:
+        r_expectancy_status = "insufficient_sample"
+    elif avg_r is not None and avg_r > 0:
+        r_expectancy_status = "positive_expectancy"
+    elif avg_r is not None and avg_r < 0:
+        r_expectancy_status = "negative_expectancy"
+    else:
+        r_expectancy_status = "flat_expectancy"
+    if (
+        len(completed) >= CALIBRATED_MIN_COMPLETED
+        and len(r_values) >= CALIBRATED_MIN_R
+        and distinct_signal_dates >= CALIBRATED_MIN_SIGNAL_DATES
+    ):
+        evidence_status = "calibrated"
+    elif len(completed) >= DIRECTIONAL_MIN_COMPLETED and len(r_values) >= DIRECTIONAL_MIN_R:
+        evidence_status = "directional"
+    else:
+        evidence_status = "collecting"
     status = "enough_sample" if len(completed) >= 20 else "small_sample" if completed else "pending_only"
     return {
         "bucket": name,
@@ -136,6 +179,13 @@ def bucket_summary(name: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
         "stopped_rate_pct": pct(stopped, len(completed)),
         "never_triggered_rate_pct": pct(never, len(completed)),
         "ambiguous_rate_pct": pct(ambiguous, len(completed)),
+        "r_sample_size": len(r_values),
+        "avg_realized_r": avg_r,
+        "r_expectancy_status": r_expectancy_status,
+        "distinct_signal_dates": distinct_signal_dates,
+        "evidence_status": evidence_status,
+        "avg_bars_to_trigger": avg([r.get("bars_to_trigger") for r, _value in r_rows]),
+        "avg_bars_trigger_to_resolution": avg([r.get("bars_trigger_to_resolution") for r, _value in r_rows]),
         "avg_horizon_return_pct": avg([r.get("horizon_return_pct") for r in completed]),
         "avg_max_favorable_move_pct": avg([r.get("max_favorable_move_pct") for r in actionable_completed]),
         "avg_max_adverse_move_pct": avg([r.get("max_adverse_move_pct") for r in actionable_completed]),
@@ -210,20 +260,37 @@ def build_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     overall = bucket_summary("overall", rows)
     completed_sections = [s for s in sections["by_composite"] if s["completed_sample_size"] > 0]
+    validated_sections = [
+        s for s in completed_sections
+        if s["evidence_status"] == "calibrated"
+    ]
+    positive_sections = [s for s in validated_sections if s["r_expectancy_status"] == "positive_expectancy"]
+    negative_sections = [s for s in validated_sections if s["r_expectancy_status"] == "negative_expectancy"]
+    exploratory_sections = [s for s in completed_sections if s not in validated_sections]
     pending_sections = [s for s in sections["by_composite"] if s["completed_sample_size"] == 0]
     return {
         "overall": overall,
+        "evidence_gate": {
+            "observation_basis": "prospective_refresh_snapshots_deduped_by_ticker_and_evaluation_window",
+            "directional_min_completed": DIRECTIONAL_MIN_COMPLETED,
+            "directional_min_r": DIRECTIONAL_MIN_R,
+            "calibrated_min_completed": CALIBRATED_MIN_COMPLETED,
+            "calibrated_min_r": CALIBRATED_MIN_R,
+            "calibrated_min_signal_dates": CALIBRATED_MIN_SIGNAL_DATES,
+            "promotion_rule": "best and weak buckets require calibrated evidence",
+        },
         "sections": sections,
         "best_buckets": sorted(
-            completed_sections,
-            key=lambda x: ((x["target_hit_rate_pct"] or 0), x["completed_sample_size"], -(x["stopped_rate_pct"] or 0)),
+            positive_sections,
+            key=lambda x: ((x["avg_realized_r"] or 0), x["completed_sample_size"], (x["target_hit_rate_pct"] or 0)),
             reverse=True,
         )[:10],
         "weak_buckets": sorted(
-            completed_sections,
-            key=lambda x: ((x["stopped_rate_pct"] or 0), x["completed_sample_size"], -(x["target_hit_rate_pct"] or 0)),
+            negative_sections,
+            key=lambda x: (-(x["avg_realized_r"] or 0), x["completed_sample_size"], (x["stopped_rate_pct"] or 0)),
             reverse=True,
         )[:10],
+        "exploratory_buckets": exploratory_sections[:10],
         "pending_buckets": pending_sections[:10],
     }
 
@@ -276,9 +343,11 @@ def sample_warning(overall: dict[str, Any]) -> str:
         return "No local signal history yet."
     if completed == 0:
         return "Signal history exists, but all outcomes are still pending. Show sample counts only; do not show win rates as evidence yet."
-    if completed < 20:
-        return "Small completed sample. Treat percentages as directional, not statistically reliable."
-    return "Enough completed samples for a first local read; still avoid overfitting."
+    if overall.get("evidence_status") == "calibrated":
+        return "Calibration gate met for this bucket; treat rates as local evidence, not a prediction."
+    if overall.get("evidence_status") == "directional":
+        return "Directional evidence only. Outcome counts are usable for monitoring, but session diversity is below the calibration gate."
+    return "Evidence is still collecting. Do not use percentages as edge evidence yet."
 
 
 def self_test() -> int:

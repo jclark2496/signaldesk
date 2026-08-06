@@ -21,7 +21,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from target_integrity import validate_observed_target
-from universe_scan import calculate_risk_reward
+from universe_scan import calculate_risk_reward, fetch_verified_chart
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_SEED = ROOT / "seed_candidates.json"
@@ -39,6 +39,161 @@ SECTOR_ETFS = {
     "auto_ev": "CARZ",
     "market": "SPY",
 }
+
+MAX_INTRADAY_AGE_MINUTES = 90.0
+MAX_INTERNAL_PRICE_DIVERGENCE_PCT = 1.0
+
+
+def parse_source_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
+    raw_health = seed.get("source_health")
+    health: dict[str, Any] = raw_health if isinstance(raw_health, dict) else {}
+    blockers: list[str] = []
+    warnings = ["single-provider internal verification only; independent price corroboration is not connected"]
+    labels = {
+        "daily": "daily source is unavailable",
+        "intraday": "intraday source is unavailable",
+        "final_price": "final price refresh is unavailable",
+        "news": "news source is unavailable",
+        "event_calendar": "event calendar source is unavailable",
+        "market_regime": "market and sector source is unavailable",
+        "corporate_actions": "corporate-action source is unavailable",
+    }
+    display_names = {
+        "daily": "daily",
+        "intraday": "intraday",
+        "final_price": "final price",
+        "news": "news",
+        "event_calendar": "event calendar",
+        "market_regime": "market and sector",
+        "corporate_actions": "corporate actions",
+    }
+    sources: dict[str, dict[str, Any]] = {}
+    for key, message in labels.items():
+        value = health.get(key)
+        source = value if isinstance(value, dict) else {}
+        sources[key] = source
+        if source.get("status") != "available":
+            blockers.append(message)
+        elif parse_source_timestamp(source.get("fetched_at")) is None:
+            blockers.append(f"{display_names[key]} fetch timestamp is unavailable")
+
+    for key in ("daily", "intraday", "final_price"):
+        if not sources[key].get("market_session_date"):
+            blockers.append(f"{display_names[key]} market session is unavailable")
+
+    reference_times = [
+        parsed
+        for parsed in (parse_source_timestamp(source.get("fetched_at")) for source in sources.values())
+        if parsed is not None
+    ]
+    latest_intraday = parse_source_timestamp(sources["intraday"].get("latest_bar_at"))
+    intraday_age_minutes = None
+    intraday_session_state = str(sources["intraday"].get("session_state") or "unknown")
+    intraday_freshness_basis = "completed_session" if intraday_session_state in {"regular_closed", "closed_after_session"} else "wall_clock"
+    daily_session = str(sources["daily"].get("market_session_date") or "")
+    intraday_session = str(sources["intraday"].get("market_session_date") or "")
+    final_price_session = str(sources["final_price"].get("market_session_date") or "")
+    market_session_date = None
+    if intraday_session_state == "regular_open":
+        if intraday_session and intraday_session == final_price_session:
+            market_session_date = intraday_session
+        elif intraday_session and final_price_session:
+            blockers.append("intraday and final-price market sessions disagree")
+        if daily_session and market_session_date:
+            try:
+                daily_date = datetime.fromisoformat(daily_session).date()
+                current_date = datetime.fromisoformat(market_session_date).date()
+                completed_session_age = (current_date - daily_date).days
+            except ValueError:
+                blockers.append("market session date is invalid")
+            else:
+                if completed_session_age < 1 or completed_session_age > 4:
+                    blockers.append("daily session is not the recent completed session for the open market")
+    else:
+        sessions = {daily_session, intraday_session, final_price_session} - {""}
+        if len(sessions) == 1:
+            market_session_date = next(iter(sessions))
+        elif len(sessions) > 1:
+            blockers.append("daily, intraday, and final-price market sessions disagree")
+    if market_session_date is None and not any("market sessions disagree" in blocker for blocker in blockers):
+        blockers.append("market session date is unavailable")
+    if latest_intraday is None:
+        blockers.append("intraday latest-bar timestamp is unavailable")
+    elif reference_times:
+        age_reference = datetime.now(timezone.utc) if intraday_session_state == "regular_open" else max(reference_times)
+        intraday_age_minutes = round((age_reference - latest_intraday).total_seconds() / 60.0, 1)
+        latest_intraday_session = latest_intraday.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        declared_intraday_session = sources["intraday"].get("market_session_date")
+        if declared_intraday_session and latest_intraday_session != declared_intraday_session:
+            blockers.append("intraday latest-bar timestamp does not match its declared market session")
+        if intraday_age_minutes < -5:
+            blockers.append("intraday latest-bar timestamp is in the future")
+        elif intraday_freshness_basis == "wall_clock" and intraday_age_minutes > MAX_INTRADAY_AGE_MINUTES:
+            blockers.append(f"intraday bar is stale ({intraday_age_minutes:.1f} minutes old)")
+    else:
+        blockers.append("source fetch timestamps are unavailable")
+
+    prices: dict[str, float] = {}
+    for key in ("daily", "intraday", "final_price"):
+        value = sources[key].get("price")
+        if isinstance(value, (int, float)) and math.isfinite(float(value)) and float(value) > 0:
+            prices[key] = float(value)
+    price_divergence_pct = None
+    if len(prices) != 3:
+        blockers.append("daily, intraday, and final prices are not all available")
+    else:
+        comparable_prices = [prices["intraday"], prices["final_price"]] if intraday_session_state == "regular_open" else list(prices.values())
+        price_divergence_pct = round((max(comparable_prices) - min(comparable_prices)) / min(comparable_prices) * 100.0, 3)
+        if price_divergence_pct > MAX_INTERNAL_PRICE_DIVERGENCE_PCT:
+            blockers.append(f"source prices disagree by {price_divergence_pct:.3f}%")
+
+    if sources["corporate_actions"].get("review_required"):
+        blockers.append("recent split requires corporate-action review before technical guidance")
+
+    providers = sorted({str(source.get("provider")) for source in sources.values() if source.get("provider")})
+    price_providers = {
+        str(sources[key].get("provider"))
+        for key in ("daily", "intraday", "final_price")
+        if sources[key].get("provider")
+    }
+    cross_source = len(price_providers) >= 2
+    warnings = (
+        ["cross-source agreement passed, but public endpoints are not execution-grade and have no availability SLA"]
+        if cross_source
+        else warnings
+    )
+    verified_status = "verified_cross_source" if cross_source else "verified_internal"
+    return {
+        "schema_version": 1,
+        "status": verified_status if not blockers else "blocked",
+        "trade_ready": not blockers,
+        "market_session_date": market_session_date,
+        "intraday_age_minutes": intraday_age_minutes,
+        "intraday_session_state": intraday_session_state,
+        "intraday_freshness_basis": intraday_freshness_basis,
+        "price_divergence_pct": price_divergence_pct,
+        "blockers": blockers,
+        "warnings": warnings,
+        "providers": providers,
+    }
+
+
+def apply_data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
+    gate = data_integrity_gate(seed)
+    seed["data_integrity"] = gate
+    return gate
 
 TICKER_SECTOR = {
     "NVDA": "semiconductors",
@@ -385,6 +540,13 @@ def fetch_yahoo_price_volume(ticker: str, timeout: float = 8.0) -> dict[str, Any
     change_5d_pct = None
     if len(closes) >= 6 and closes[-6]:
         change_5d_pct = (closes[-1] - closes[-6]) / closes[-6] * 100.0
+    quote_timestamp = meta.get("regularMarketTime")
+    quote_session_date = (
+        datetime.fromtimestamp(int(quote_timestamp), timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        if isinstance(quote_timestamp, (int, float))
+        else None
+    )
+    history_session_date = latest_market_session_date(result)
     return {
         "ticker": ticker.upper(),
         "price": float(latest_price) if isinstance(latest_price, (int, float)) else None,
@@ -396,7 +558,9 @@ def fetch_yahoo_price_volume(ticker: str, timeout: float = 8.0) -> dict[str, Any
         "sma_20": sma_20,
         "above_20d": bool(latest_price and sma_20 and latest_price >= sma_20),
         "change_5d_pct": change_5d_pct,
-        "market_session_date": latest_market_session_date(result),
+        "market_session_date": quote_session_date,
+        "history_session_date": history_session_date,
+        "history_current": bool(quote_session_date and history_session_date and quote_session_date == history_session_date),
         "provider": "Yahoo chart endpoint",
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -413,15 +577,24 @@ def enrich_seeds_with_price_volume(seed_feed: dict[str, Any], snapshot_path: Pat
     }
     for seed in candidates:
         ticker = seed["ticker"].upper()
+        source_health = seed.setdefault("source_health", {})
+        source_health["final_price"] = {"status": "unavailable", "provider": "Yahoo chart endpoint"}
         try:
             pv = fetch_yahoo_price_volume(ticker)
             snapshot["results"][ticker] = pv
-            if pv.get("price") is not None:
+            source_health["final_price"] = {
+                "status": "available",
+                "provider": pv.get("provider", "Yahoo chart endpoint"),
+                "fetched_at": pv.get("fetched_at") or snapshot["generated_at"],
+                "market_session_date": pv.get("market_session_date"),
+                "price": pv.get("price"),
+            }
+            if pv.get("price") is not None and pv.get("history_current"):
                 seed["price"] = fmt_price(pv["price"])
                 refresh_trade_levels_from_price(seed, float(pv["price"]))
-            if pv.get("day_change_pct") is not None:
+            if pv.get("day_change_pct") is not None and pv.get("history_current"):
                 seed["day"] = fmt_pct(pv["day_change_pct"])
-            if pv.get("rel_volume") is not None:
+            if pv.get("rel_volume") is not None and pv.get("history_current"):
                 seed["rel"] = fmt_rel(pv["rel_volume"])
                 vol_score = volume_component_from_rel(pv["rel_volume"])
                 if vol_score is not None:
@@ -469,7 +642,7 @@ def fetch_market_regime(snapshot_path: Path | None = None) -> tuple[dict[str, An
     errors: dict[str, str] = {}
     for symbol in symbols:
         try:
-            results[symbol] = fetch_yahoo_price_volume(symbol)
+            results[symbol] = fetch_yahoo_price_volume(symbol) if symbol == "^VIX" else fetch_verified_chart(symbol)
         except Exception as exc:  # noqa: BLE001 - prototype should fall back cleanly.
             errors[symbol] = str(exc)
         time.sleep(0.08)
@@ -518,6 +691,18 @@ def fetch_market_regime(snapshot_path: Path | None = None) -> tuple[dict[str, An
             "market_score": sector_score_from_bucket(bucket),
         }
 
+    required_verified_symbols = {"SPY", "QQQ", "IWM", *SECTOR_ETFS.values()}
+    verified_sessions = {
+        str(results[symbol].get("source_health", {}).get("market_session_date"))
+        for symbol in required_verified_symbols
+        if results.get(symbol, {}).get("source_health", {}).get("market_session_date")
+    }
+    market_sources_ready = (
+        required_verified_symbols.issubset(results)
+        and "^VIX" in results
+        and len(verified_sessions) == 1
+    )
+    regime_checked_at = datetime.now(timezone.utc).isoformat()
     regime = {
         "label": label,
         "summary": summary,
@@ -533,6 +718,15 @@ def fetch_market_regime(snapshot_path: Path | None = None) -> tuple[dict[str, An
             "VIX": {"price": fmt_price(vix.get("price")), "day": fmt_pct(vix.get("day_change_pct")), "above_20d": bool(vix.get("above_20d"))},
         },
         "sectors": sectors,
+        "data_integrity": {
+            "status": "available" if market_sources_ready else "unavailable",
+            "provider": "Nasdaq historical + Yahoo VIX quote",
+            "fetched_at": regime_checked_at,
+            "market_session_date": next(iter(verified_sessions)) if len(verified_sessions) == 1 else None,
+            "required_symbols": sorted(required_verified_symbols),
+            "missing_symbols": sorted(required_verified_symbols - set(results)),
+            "errors": sorted(errors),
+        },
     }
     snapshot = {"generated_at": datetime.now(timezone.utc).isoformat(), "results": results, "errors": errors, "regime": regime}
     if snapshot_path:
@@ -547,6 +741,7 @@ def apply_market_sector_context(seed_feed: dict[str, Any], regime: dict[str, Any
         ticker = seed["ticker"].upper()
         sector = seed.get("sector") or TICKER_SECTOR.get(ticker, "market")
         seed["sector"] = sector
+        seed.setdefault("source_health", {})["market_regime"] = deepcopy(regime.get("data_integrity", {}))
         context = sectors.get(sector, {})
         market_score = int(context.get("market_score", seed.get("score_inputs", {}).get("market_fit", 5)))
         seed.setdefault("score_inputs", {})["market_fit"] = market_score
@@ -687,6 +882,14 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
     intraday = seed.get("intraday") or {}
     event = seed.get("event_risk") or {}
     catalyst = seed.get("catalyst_detail") or {}
+    integrity = seed.get("data_integrity") or {
+        # build_candidate() always evaluates integrity first, and validate_candidate()
+        # rejects trade memberships without it. The standalone quality function keeps
+        # neutral defaults so focused scoring/RR tests are not masked by orchestration.
+        "trade_ready": True,
+        "status": "not_evaluated",
+        "blockers": [],
+    }
     rec_class = str(seed.get("recClass_seed") or "wait").lower()
 
     target_valid, target_integrity_reason, computed_r = validate_observed_target(rr)
@@ -698,7 +901,9 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
     catalyst_score = score_input_value(seed, "catalyst", 0)
 
     positives: list[str] = []
-    blockers: list[str] = []
+    blockers: list[str] = list(integrity.get("blockers") or [])
+    if integrity.get("trade_ready"):
+        positives.append("required market inputs passed internal integrity checks")
 
     if market_fit >= 7:
         positives.append("market/sector backdrop supports selective longs")
@@ -753,6 +958,7 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
 
     active_buy_allowed = (
         rec_class == "buy"
+        and bool(integrity.get("trade_ready"))
         and target_valid
         and market_fit >= 6
         and volume >= 12
@@ -767,7 +973,9 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
     if rec_class == "buy" and not active_buy_allowed:
         # Convert borderline buys into useful wait states without discarding them.
         seed["recClass_seed"] = "wait"
-        if r_to_t1 < 1.25:
+        if not integrity.get("trade_ready"):
+            seed["recLine_seed"] = "Wait for verified data"
+        elif r_to_t1 < 1.25:
             seed["recLine_seed"] = "Wait for better R/R"
         elif intraday_status not in {"confirmed", "constructive"}:
             seed["recLine_seed"] = "Wait for intraday confirmation"
@@ -963,15 +1171,22 @@ def apply_catalyst_context(seed: dict[str, Any]) -> None:
         seed["recText_seed"] = f"{seed.get('recText_seed', 'Best effort: use defined risk.')} Catalyst check: {plain_line}"
 
 
+def finalize_list_memberships(lists: list[str], desk_lane: str | None) -> list[str]:
+    if desk_lane == "on_deck":
+        lists = [kind for kind in lists if kind not in {"day", "swing"}]
+    if desk_lane in {"core", "on_deck"} and desk_lane not in lists:
+        lists.append(desk_lane)
+    return lists
+
+
 def build_candidate(seed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     apply_catalyst_context(seed)
+    integrity = apply_data_integrity_gate(seed)
     gate = apply_quality_gate(seed)
     decision = apply_decision_layer(seed, gate)
     scored = score_candidate(seed)
     desk_lane = seed.get("desk_lane")
-    lists = list(scored.lists)
-    if desk_lane in {"core", "on_deck"} and desk_lane not in lists:
-        lists.append(desk_lane)
+    lists = finalize_list_memberships(list(scored.lists), desk_lane)
     candidate = {
         "company": seed["company"],
         "price": seed.get("price", "-"),
@@ -1004,6 +1219,8 @@ def build_candidate(seed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         "intraday": deepcopy(seed.get("intraday", {})),
         "risk_reward": deepcopy(seed.get("risk_reward", {})),
         "event_risk": deepcopy(seed.get("event_risk", {})),
+        "source_health": deepcopy(seed.get("source_health", {})),
+        "data_integrity": deepcopy(integrity),
         "quality_gate": deepcopy(gate),
         "decision": deepcopy(decision),
         "teamIdea": ({**deepcopy(seed.get("team_idea")), "status": "analyzed"} if seed.get("team_idea") else None),
@@ -1156,6 +1373,9 @@ def validate_candidate(ticker: str, c: dict[str, Any]) -> list[str]:
         errors.append(f"{ticker}: invalid desk_lane")
     if desk_lane in {"core", "on_deck"} and desk_lane not in c.get("list", []):
         errors.append(f"{ticker}: {desk_lane} membership missing from lists")
+    trade_lists = {"day", "swing"}.intersection(c.get("list", []))
+    if desk_lane == "on_deck" and trade_lists:
+        errors.append(f"{ticker}: On Deck names cannot belong to trade lists")
     if not isinstance(c.get("score"), int) or not 0 <= c["score"] <= 100:
         errors.append(f"{ticker}: score must be 0-100 int")
     if "Invalidation" not in c.get("plan", {}):

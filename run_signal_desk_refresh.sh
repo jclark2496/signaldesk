@@ -81,7 +81,7 @@ printf '[%s] Signal Desk refresh starting\n' "$TS"
 printf 'Mode: %s\n' "$([[ "$DEPLOY" == "1" ]] && echo deploy || echo local-only)"
 printf 'Limit: %s\n' "$LIMIT"
 
-python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/embed_signaldesk_data.py" "$ROOT/verify_signaldesk_deploy.py"
+python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/market_data_verification.py" "$ROOT/market_event_calendar.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/embed_signaldesk_data.py" "$ROOT/verify_signaldesk_deploy.py"
 
 "$ROOT/universe_scan.py" --limit "$LIMIT" --team-ideas "$ROOT/team_ideas.json"
 "$ROOT/update_13f_context.py" --seed "$CANDIDATES" --out "$ROOT/institutional_13f_context.json"
@@ -303,6 +303,7 @@ if errors:
 
 records = []
 skipped_no_target = []
+skipped_invalid_target = []
 for ticker, d in sorted(data.items()):
     plan = d.get("plan", {})
     chart = d.get("chart", {})
@@ -370,15 +371,23 @@ for ticker, d in sorted(data.items()):
         skipped_no_target.append({"ticker": ticker, "reason": target_reason})
         continue
     if target_status != "valid":
-        raise SystemExit(f"{ticker}: refusing invalid v2 snapshot: {target_reason}")
+        skipped_invalid_target.append({"ticker": ticker, "reason": target_reason})
+        continue
     records.append(record)
 
+if skipped_invalid_target:
+    summary["warnings"].extend(
+        f"{item['ticker']}: skipped invalid v2 snapshot: {item['reason']}"
+        for item in skipped_invalid_target
+    )
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
 with snapshot_log_path.open("a") as f:
     for record in records:
         f.write(json.dumps(record, sort_keys=True) + "\n")
-snapshot_run_path.write_text(json.dumps({"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "records": records}, indent=2) + "\n")
-snapshot_latest_path.write_text(json.dumps({"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "records": records}, indent=2) + "\n")
-print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "snapshot_log": str(snapshot_log_path), "snapshot_run": str(snapshot_run_path)}, indent=2))
+snapshot_payload = {"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "records": records}
+snapshot_run_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
+snapshot_latest_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
+print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "snapshot_log": str(snapshot_log_path), "snapshot_run": str(snapshot_run_path)}, indent=2))
 PY
 
 if [[ "$LIMIT" == "20" ]]; then

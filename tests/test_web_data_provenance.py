@@ -105,12 +105,37 @@ class DataProvenanceBrowserTests(unittest.TestCase):
         self.assertIn("Saved fallback", self.page.locator("#freshness").inner_text())
 
     def test_stale_threshold_is_explicit_at_forty_five_minutes(self):
+        trade_ticker = next(iter(ScenarioHandler.feed["data"]))
+        trade = ScenarioHandler.feed["data"][trade_ticker]
+        trade["list"] = list(dict.fromkeys([*(trade.get("list") or []), "day"]))
+        trade["recClass"] = "buy"
+        trade.setdefault("quality_gate", {})["active_buy_allowed"] = True
+        trade["quality_gate"]["verdict"] = "Trade candidate"
+        trade["data_integrity"] = {
+            "trade_ready": True,
+            "status": "verified_cross_source",
+            "market_session_date": "2026-08-05",
+            "intraday_age_minutes": 4.0,
+            "price_divergence_pct": 0.12,
+            "providers": ["Nasdaq public historical endpoint", "Yahoo chart endpoint"],
+            "blockers": [],
+            "warnings": ["public endpoints are not execution-grade"],
+        }
         ScenarioHandler.feed["generated_at"] = (
             datetime.now(timezone.utc) - timedelta(minutes=44)
         ).isoformat()
         self.load()
         self.assertFalse(self.page.locator("#dataAlert").is_visible())
         self.assertIn("Current", self.page.locator("#freshness").inner_text())
+        self.page.locator('[data-list="day"]').click()
+        self.assertIn(trade_ticker, self.page.locator("#rankList").inner_text())
+        self.assertEqual(self.page.evaluate("ticker => deskAction(data[ticker])", trade_ticker), "BUY")
+        self.page.goto(self.base + f"#{trade_ticker}", wait_until="domcontentloaded")
+        self.page.wait_for_function("document.querySelector('#workspace')?.classList.contains('on')")
+        detail_text = self.page.locator("body").inner_text()
+        self.assertIn("DATA INTEGRITY", detail_text)
+        self.assertIn("Cross-source verified", detail_text)
+        self.assertIn("Nasdaq public historical endpoint", detail_text)
 
         ScenarioHandler.feed["generated_at"] = (
             datetime.now(timezone.utc) - timedelta(minutes=46)
@@ -121,6 +146,12 @@ class DataProvenanceBrowserTests(unittest.TestCase):
         self.assertIn("Stale data", text)
         self.assertIn("Recommendations may be stale", text)
         self.assertIn("Stale", self.page.locator("#freshness").inner_text())
+        self.page.locator('[data-list="day"]').click()
+        desk_text = self.page.locator("#rankList").inner_text()
+        self.assertIn(trade_ticker, desk_text)
+        self.assertEqual(self.page.evaluate("counts().active"), 0)
+        self.assertFalse(self.page.evaluate("ticker => tradeItemReady(data[ticker])", trade_ticker))
+        self.assertEqual(self.page.evaluate("ticker => deskAction(data[ticker])", trade_ticker), "WAIT")
 
     def test_missing_pattern_stats_discloses_partial_fallback_only(self):
         ScenarioHandler.stats_status = 503
@@ -131,6 +162,23 @@ class DataProvenanceBrowserTests(unittest.TestCase):
         self.assertIn("Pattern history fallback", text)
         self.assertNotIn("Live feed unavailable", text)
         self.assertIn("Current", self.page.locator("#freshness").inner_text())
+
+    def test_directional_pattern_sample_does_not_show_rates_as_evidence(self):
+        ScenarioHandler.stats["overall"].update({
+            "sample_size": 40,
+            "completed_sample_size": 20,
+            "evidence_status": "directional",
+            "target_hit_rate_pct": 60.0,
+        })
+        ScenarioHandler.stats["sample_warning"] = "Directional evidence only."
+        self.load()
+        ticker = next(iter(ScenarioHandler.feed["data"]))
+
+        html = self.page.evaluate("ticker => historyHtml(ticker, data[ticker])", ticker)
+
+        self.assertIn("Directional only", html)
+        self.assertIn("Rates hidden until the calibration gate is met", html)
+        self.assertNotIn("60.0%", html)
 
     def test_refresh_failure_keeps_previous_data_warning_visible(self):
         self.load()

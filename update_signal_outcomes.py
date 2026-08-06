@@ -178,14 +178,18 @@ def outcome_from_bars(snapshot: dict[str, Any], bars: list[dict[str, Any]], now:
     hit_target2 = False
     ambiguous = False
     triggered_date = None
+    triggered_index = None
+    resolved_date = None
+    resolved_index = None
 
     if hit_entry:
         triggered = False
-        for r in window:
+        for bar_index, r in enumerate(window):
             touched_entry = r["high"] >= entry
             if not triggered and touched_entry:
                 triggered = True
                 triggered_date = r["date"]
+                triggered_index = bar_index
             if not triggered:
                 continue
             stop_touch = r["low"] <= stop
@@ -196,16 +200,24 @@ def outcome_from_bars(snapshot: dict[str, Any], bars: list[dict[str, Any]], now:
                 hit_stop = stop_touch
                 hit_target1 = t1_touch
                 hit_target2 = t2_touch
+                resolved_date = r["date"]
+                resolved_index = bar_index
                 break
             if t2_touch:
                 hit_target2 = True
                 hit_target1 = True
+                resolved_date = r["date"]
+                resolved_index = bar_index
                 break
             if t1_touch:
                 hit_target1 = True
+                resolved_date = r["date"]
+                resolved_index = bar_index
                 break
             if stop_touch:
                 hit_stop = True
+                resolved_date = r["date"]
+                resolved_index = bar_index
                 break
 
     if ambiguous:
@@ -229,6 +241,13 @@ def outcome_from_bars(snapshot: dict[str, Any], bars: list[dict[str, Any]], now:
         "window_start": window[0]["date"],
         "window_end": window[-1]["date"],
         "triggered_date": triggered_date,
+        "resolved_date": resolved_date,
+        "bars_to_trigger": triggered_index,
+        "bars_trigger_to_resolution": (
+            resolved_index - triggered_index
+            if resolved_index is not None and triggered_index is not None
+            else None
+        ),
         "hit_entry": hit_entry,
         "hit_stop": hit_stop,
         "hit_target1": hit_target1,
@@ -242,7 +261,7 @@ def outcome_from_bars(snapshot: dict[str, Any], bars: list[dict[str, Any]], now:
 
 
 def outcome_signature(record: dict[str, Any]) -> dict[str, Any]:
-    keys = ["outcome_label", "bars_evaluated", "window_end", "hit_entry", "hit_stop", "hit_target1", "hit_target2", "horizon_return_pct"]
+    keys = ["outcome_label", "bars_evaluated", "window_end", "triggered_date", "resolved_date", "bars_to_trigger", "bars_trigger_to_resolution", "hit_entry", "hit_stop", "hit_target1", "hit_target2", "horizon_return_pct"]
     return {k: record.get(k) for k in keys}
 
 

@@ -35,6 +35,24 @@ class RefreshTimerContractTests(unittest.TestCase):
                 self.assertNotIn("roster_observations_v1.jsonl", script)
                 self.assertNotIn("roster_swap.py", script)
 
+    def test_refresh_runners_compile_trust_layer_modules_before_fetching(self):
+        for name in ["run_signal_desk_refresh.sh", "run_signal_desk_refresh_vps.sh"]:
+            script = (ROOT / name).read_text()
+            compile_line = next(line for line in script.splitlines() if "python3 -m py_compile" in line)
+            with self.subTest(name=name):
+                self.assertIn('"$ROOT/market_data_verification.py"', compile_line)
+                self.assertIn('"$ROOT/market_event_calendar.py"', compile_line)
+
+    def test_refresh_runners_validate_decision_contract_before_publication(self):
+        for name in ["run_signal_desk_refresh.sh", "run_signal_desk_refresh_vps.sh"]:
+            script = (ROOT / name).read_text()
+            with self.subTest(name=name):
+                self.assertIn('"decision"', script)
+                self.assertIn('"one_sentence_verdict"', script)
+                self.assertIn("missing decision", script)
+                self.assertIn("decision missing", script)
+                self.assertIn("decision copy is not plain-English enough", script)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ class OperatorBriefUiTests(unittest.TestCase):
         cls.text = HTML.read_text()
 
     def test_version_and_accessible_dialog_are_present(self):
-        self.assertIn('const UI_VERSION = "1.51-operator-brief-read-only";', self.text)
+        self.assertIn('const UI_VERSION = "1.57-source-calibration";', self.text)
         self.assertIn('id="operatorBriefBtn"', self.text)
         self.assertIn('aria-controls="operatorBriefDialog"', self.text)
         self.assertIn('id="operatorBriefDialog"', self.text)

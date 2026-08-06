@@ -43,33 +43,33 @@ class MobilePriorityBrowserTests(unittest.TestCase):
         page.locator("#rankList a.row").first.wait_for(state="visible")
         return page
 
-    def test_mobile_board_orders_decision_list_before_market_depth(self):
+    def test_mobile_board_keeps_market_brief_before_candidates_with_sector_depth_collapsed(self):
         page = self.open_board()
         tops = page.evaluate(
             """({
-              regime: document.querySelector('#regimeCard').getBoundingClientRect().top,
-              list: document.querySelector('.listCard').getBoundingClientRect().top,
-              market: document.querySelector('#marketDeck').getBoundingClientRect().top
+              brief: document.querySelector('#marketBrief').getBoundingClientRect().top,
+              list: document.querySelector('.listCard').getBoundingClientRect().top
             })"""
         )
-        self.assertLess(tops["regime"], tops["list"])
-        self.assertLess(tops["list"], tops["market"])
+        self.assertLess(tops["brief"], tops["list"])
 
-        pulse_toggle = page.locator("#regimeCard .mobileDepthToggle")
-        market_toggle = page.locator("#marketDeck .mobileDepthToggle")
-        self.assertTrue(pulse_toggle.is_visible())
-        self.assertTrue(market_toggle.is_visible())
-        self.assertEqual(pulse_toggle.get_attribute("aria-expanded"), "false")
-        self.assertEqual(market_toggle.get_attribute("aria-expanded"), "false")
-        self.assertFalse(page.locator("#regimeCard .mobileDepthContent").is_visible())
-        self.assertFalse(page.locator("#marketDeck .mobileDepthContent").is_visible())
+        self.assertTrue(page.locator("#marketBrief .marketEvidence").is_visible())
+        self.assertEqual(page.locator("#marketBrief .marketPulseItem").count(), 4)
+        self.assertEqual(page.locator("#marketBrief .mobileDepthToggle").count(), 0)
 
-        for toggle in (pulse_toggle, market_toggle):
-            self.assertGreaterEqual(toggle.bounding_box()["height"], 44)
-            toggle.click()
-            self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
-        self.assertTrue(page.locator("#regimeCard .mobileDepthContent").is_visible())
-        self.assertTrue(page.locator("#marketDeck .mobileDepthContent").is_visible())
+        sector_details = page.locator("#marketSectorDetails")
+        self.assertIsNone(sector_details.get_attribute("open"))
+        self.assertFalse(sector_details.locator(".marketSectorTable").is_visible())
+        summary = sector_details.locator(":scope > summary")
+        self.assertGreaterEqual(summary.bounding_box()["height"], 44)
+        summary.click()
+        self.assertTrue(sector_details.locator(".marketSectorTable").is_visible())
+        self.assertGreater(sector_details.locator(".marketSectorRow").count(), 0)
+
+        dimensions = page.evaluate(
+            "({scrollWidth: document.documentElement.scrollWidth, width: innerWidth})"
+        )
+        self.assertLessEqual(dimensions["scrollWidth"], dimensions["width"])
         page.close()
 
     def test_mobile_list_starts_with_three_and_reveals_all(self):
@@ -153,11 +153,12 @@ class MobilePriorityBrowserTests(unittest.TestCase):
         self.assertGreater(total, 3)
         self.assertEqual(page.locator("#rankList .rowWrap:visible").count(), total)
         self.assertFalse(page.locator("#rankList .mobileListToggle").is_visible())
-        self.assertFalse(page.locator("#regimeCard .mobileDepthToggle").is_visible())
-        self.assertTrue(page.locator("#regimeCard .mobileDepthContent").is_visible())
+        self.assertTrue(page.locator("#marketBrief .marketEvidence").is_visible())
+        self.assertEqual(page.locator("#marketBrief .marketPulseItem").count(), 4)
+        self.assertIsNone(page.locator("#marketSectorDetails").get_attribute("open"))
         tops = page.evaluate(
             """({
-              market: document.querySelector('#marketDeck').getBoundingClientRect().top,
+              market: document.querySelector('#marketBrief').getBoundingClientRect().top,
               list: document.querySelector('.listCard').getBoundingClientRect().top
             })"""
         )
