@@ -1,0 +1,73 @@
+#!/bin/bash
+# signaldesk-publish-page: publish the Signal Desk page from stdin with the live data embedded.
+# Run as root via sudo by signaldesk-deploy. Takes no arguments.
+#   - reads the page from stdin only (cap 10 MiB); never reads a path from the caller
+#   - requires const UI_VERSION and one const EMBEDDED_FEED line
+#   - holds /opt/signal.sandalsrocks.com/refresh.lock (flock -w 900) for the whole publish
+#   - embeds the live feed and pattern stats the same way the refresh does
+#   - fails closed unless the page's stripped hash (const EMBEDDED_ lines removed) is unchanged by the embed
+#   - swaps the page in with one rename as root:root 664; restarts nothing
+# Prints the stripped sha256 and UI_VERSION so the caller can compare against its expected hash.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8
+
+[ "$#" -eq 0 ] || { echo "signaldesk-publish-page takes no arguments" >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo "must run as root" >&2; exit 2; }
+
+MAX_BYTES=$((10 * 1024 * 1024))
+MIN_BYTES=$((100 * 1024))
+LIVE=/var/www/signal.sandalsrocks.com/index.html
+DATA=/opt/signal-desk-data
+FEED="$DATA/signals.json"
+STATS="$DATA/results/pattern_stats.json"
+EMBED="$DATA/embed_signaldesk_data.py"
+LOCK=/opt/signal.sandalsrocks.com/refresh.lock
+
+stripped_sha() { grep -v '^const EMBEDDED_' "$1" | sha256sum | cut -d' ' -f1; }
+ui_version() { grep -m1 -o 'const UI_VERSION = "[^"]*"' "$1" || true; }
+
+WORK_DIR=$(mktemp -d)
+TMP_LIVE="$(dirname "$LIVE")/.index.html.publish-$$"
+trap 'rm -rf "$WORK_DIR"; rm -f "$TMP_LIVE"' EXIT
+IN="$WORK_DIR/input.html"
+WORK="$WORK_DIR/index.html"
+
+head -c $((MAX_BYTES + 1)) > "$IN"
+size=$(stat -c '%s' "$IN")
+[ "$size" -gt 0 ] || { echo "empty stdin; nothing published" >&2; exit 1; }
+[ "$size" -le "$MAX_BYTES" ] || { echo "stdin over ${MAX_BYTES} bytes; nothing published" >&2; exit 1; }
+
+version=$(ui_version "$IN")
+[ -n "$version" ] || { echo "no const UI_VERSION in input; nothing published" >&2; exit 1; }
+[ "$(grep -c '^const EMBEDDED_FEED = ' "$IN")" -eq 1 ] || { echo "input needs exactly one const EMBEDDED_FEED line; nothing published" >&2; exit 1; }
+expected=$(stripped_sha "$IN")
+
+[ -f "$LIVE" ] && [ ! -L "$LIVE" ] || { echo "live page missing or a symlink: $LIVE" >&2; exit 1; }
+[ -f "$FEED" ] || { echo "live feed missing: $FEED" >&2; exit 1; }
+[ -f "$LOCK" ] || { echo "refresh lock missing: $LOCK" >&2; exit 1; }
+
+exec 9<"$LOCK"
+flock -w 900 9 || { echo "refresh lock not acquired within 900s; nothing published" >&2; exit 75; }
+
+cp "$IN" "$WORK"
+stats_args=()
+[ -f "$STATS" ] && stats_args=(--pattern-stats "$STATS")
+/usr/bin/python3 "$EMBED" --html "$WORK" --feed "$FEED" ${stats_args[@]+"${stats_args[@]}"} >/dev/null
+
+actual=$(stripped_sha "$WORK")
+[ "$actual" = "$expected" ] || { echo "stripped hash changed during embed ($actual != $expected); nothing published" >&2; exit 1; }
+[ "$(ui_version "$WORK")" = "$version" ] || { echo "UI_VERSION lost during embed; nothing published" >&2; exit 1; }
+out_size=$(stat -c '%s' "$WORK")
+[ "$out_size" -ge "$MIN_BYTES" ] && [ "$out_size" -le $((2 * MAX_BYTES)) ] || { echo "embedded page size ${out_size} out of range; nothing published" >&2; exit 1; }
+
+install -o root -g root -m 664 "$WORK" "$TMP_LIVE"
+mv -f "$TMP_LIVE" "$LIVE"
+
+live_sha=$(stripped_sha "$LIVE")
+[ "$live_sha" = "$expected" ] || { echo "installed page stripped hash mismatch: $live_sha" >&2; exit 1; }
+echo "stripped_sha256=$expected"
+echo "$version"
+stat -c '%U:%G %a %s %n' "$LIVE"
+echo "published ok"
