@@ -1,0 +1,64 @@
+[Unit]
+Description=Signal Desk unprivileged member Hermes gateway
+Documentation=https://hermes-agent.nousresearch.com/docs
+After=network-online.target signaldesk-member-tools.service
+Wants=network-online.target signaldesk-member-tools.service
+Requires=signaldesk-member-tools.service
+ConditionPathExists=/var/lib/signaldesk-member/hermes/config.yaml
+ConditionPathExists=/var/lib/signaldesk-member/hermes/SOUL.md
+
+[Service]
+Type=simple
+User=signaldesk-member
+Group=signaldesk-member
+WorkingDirectory=/var/lib/signaldesk-member/workspace
+Environment=HOME=/var/lib/signaldesk-member/hermes
+Environment=HERMES_HOME=/var/lib/signaldesk-member/hermes
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/signaldesk-member/member.env
+ExecStart=/usr/local/bin/hermes gateway run
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+ReadWritePaths=/var/lib/signaldesk-member/hermes
+ReadWritePaths=/var/lib/signaldesk-member/workspace
+ReadOnlyPaths=/var/lib/signaldesk-member/hermes/config.yaml
+ReadOnlyPaths=/var/lib/signaldesk-member/hermes/SOUL.md
+InaccessiblePaths=-/opt/signal-desk-data
+InaccessiblePaths=-/opt/signal.sandalsrocks.com
+InaccessiblePaths=-/var/www/signal.sandalsrocks.com
+InaccessiblePaths=-/var/lib/signal-desk-operator
+InaccessiblePaths=-/root
+InaccessiblePaths=-/home
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=2G
+CPUQuota=100%
+TasksMax=96
+TimeoutStartSec=90s
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

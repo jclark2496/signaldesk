@@ -1,0 +1,420 @@
+name: Publish live gateway and member-tools
+
+# A pull request checks sizes and sha256 hashes and does not SSH.
+# A push to main publishes only after every hash matches.
+# A hash mismatch publishes nothing and restarts nothing.
+#
+# A merge writes only these 14 paths:
+#   /opt/signal.sandalsrocks.com/gateway.py
+#     fetched by SHA 06ee76346391896ee4011a8ae9ed93690bee0ff4
+#     (that history is not merged)
+#   /opt/signaldesk-member-tools/runtime-install.json                         mode 600
+#   /opt/signaldesk-member-tools/deploy/member_assistant/README.md
+#   /opt/signaldesk-member-tools/deploy/member_assistant/__init__.py
+#   /opt/signaldesk-member-tools/deploy/member_assistant/audit_member.py
+#   /opt/signaldesk-member-tools/deploy/member_assistant/install_member.py
+#   /opt/signaldesk-member-tools/deploy/member_assistant/mcp_server.py
+#   /opt/signaldesk-member-tools/deploy/member_assistant/member-SOUL.md
+#   /opt/signaldesk-member-tools/deploy/member_assistant/member-config.yaml
+#   /opt/signaldesk-member-tools/deploy/member_assistant/member_auth.py
+#   /opt/signaldesk-member-tools/deploy/member_assistant/member_store.py
+#   /opt/signaldesk-member-tools/deploy/member_assistant/publish_inputs.py
+#   /opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member-tools.service
+#   /opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member.service
+# The .service files are copied into that tree only. They are not copied to
+# /etc/systemd or /lib/systemd. Nothing is daemon-reloaded or enabled.
+#
+# Only after every install succeeds, restart signaldesk-member-tools and
+# signal-sandalsrocks. No other unit is restarted.
+#
+# Secrets (names only; values stay in GitHub):
+#   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_SSH_KNOWN_HOSTS
+# Optional: VPS_SSH_PORT (unset means 22).
+# VPS_USER=root is refused. The SSH account must be signaldesk-deploy.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: publish-live-gateway-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout member-tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Fetch gateway by SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 06ee76346391896ee4011a8ae9ed93690bee0ff4
+          path: gateway-source
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check hashes
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/check_bytes.py" << 'CHECK_BYTES_PY'
+          import hashlib
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ROOT = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
+          GATEWAY_SHA = "06ee76346391896ee4011a8ae9ed93690bee0ff4"
+          EXPECTED = (
+              ("gateway-source/deploy/team-ideas/gateway.py", 69113, "92551124ab47b4a37d1a2950327969eab9fac3a98f42946952eaa4ad1819c8a6"),
+              ("deploy/live-member-tools/runtime-install.json", 1964, "5e6e3ca7d34eb802eb66d6c731d49fc1aec2828b6de13b29e9109c2e9a86217e"),
+              ("deploy/live-member-tools/deploy/member_assistant/README.md", 1988, "c5fbd712e4a889e40e8bfbdae4c7baaea686b45b4ac3c84783e8fdea17c70699"),
+              ("deploy/live-member-tools/deploy/member_assistant/__init__.py", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+              ("deploy/live-member-tools/deploy/member_assistant/audit_member.py", 9166, "b968e6c5caa160a6bec3dd648a43c877f8dd51b7a75d346d43fa7a4ea4298a4d"),
+              ("deploy/live-member-tools/deploy/member_assistant/install_member.py", 8188, "33537a822df9f65a7e7f0c4e84a39ddfe0529ada5d37f027f0ae598b4869675c"),
+              ("deploy/live-member-tools/deploy/member_assistant/mcp_server.py", 2768, "06e9b18c36c83f790c0aad92de91d3b07d3eb0360c9186b999c3b728bef6f7cd"),
+              ("deploy/live-member-tools/deploy/member_assistant/member-SOUL.md", 2149, "5b3de97602c81ac7a918c14d076772720b807bdc036f6f1b629833cfa968c944"),
+              ("deploy/live-member-tools/deploy/member_assistant/member-config.yaml", 1001, "fcad11a3f0546b816f5575e0043585bc74e2b74043361ce9e48563bbafcd6f52"),
+              ("deploy/live-member-tools/deploy/member_assistant/member_auth.py", 1170, "59e42a74a8e0527fe9e1f05f07dac8d89bc717a43954fcfa95ad534f3cd0b81c"),
+              ("deploy/live-member-tools/deploy/member_assistant/member_store.py", 35515, "4abd24505121402e52ae6721a2675df8860280840c7fcba996cc189e1d19f8b6"),
+              ("deploy/live-member-tools/deploy/member_assistant/publish_inputs.py", 7309, "58bf655bd2c19ac13c7ca902a7ceb750df289edf208fe8d993d29f2eaad4fe7e"),
+              ("deploy/live-member-tools/deploy/member_assistant/signaldesk-member-tools.service", 1689, "5d54bc5190320b07a316fa9c7573f1236dc6f1d882f6532535f85a1090aa6046"),
+              ("deploy/live-member-tools/deploy/member_assistant/signaldesk-member.service", 1907, "cfe33fb28fedbf35be1509f8e59ff94e56f94a6284cb108639dca2438b59de41"),
+          )
+
+          def fail(message):
+              print(f"::error::{message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def git_bytes(repo, spec):
+              return subprocess.check_output(
+                  ["git", "-C", str(repo), "-c", "core.autocrlf=false", "show", spec],
+              )
+
+          def main():
+              if len(EXPECTED) != 14:
+                  fail("expected 14 files; refusing to publish")
+              gateway_repo = ROOT / "gateway-source"
+              if not gateway_repo.is_dir():
+                  fail("gateway source checkout is missing; refusing to publish")
+              head = subprocess.check_output(
+                  ["git", "-C", str(gateway_repo), "rev-parse", "HEAD"],
+                  text=True,
+              ).strip()
+              if head != GATEWAY_SHA:
+                  fail(
+                      "gateway checkout is not "
+                      + GATEWAY_SHA
+                      + "; refusing to publish"
+                  )
+              for rel, size, digest in EXPECTED:
+                  path = (ROOT / rel).resolve()
+                  if path != ROOT and ROOT not in path.parents:
+                      fail(f"path escapes workspace: {rel}; refusing to publish")
+                  if path.is_symlink() or not path.is_file():
+                      fail(f"missing {rel}; refusing to publish")
+                  data = path.read_bytes()
+                  got = hashlib.sha256(data).hexdigest()
+                  if len(data) != size or got != digest:
+                      fail(
+                          f"hash mismatch for {rel}; size {len(data)}; "
+                          "refusing to publish. A hash mismatch publishes nothing."
+                      )
+                  if rel.startswith("gateway-source/"):
+                      blob = git_bytes(
+                          gateway_repo,
+                          GATEWAY_SHA + ":deploy/team-ideas/gateway.py",
+                      )
+                  else:
+                      blob = git_bytes(ROOT, "HEAD:" + rel)
+                  if blob != data:
+                      fail(
+                          f"{rel} does not match the git bytes; refusing to publish"
+                      )
+                  print(f"verified {rel} {len(data)} {got}")
+              print("14 files match. A hash mismatch publishes nothing.")
+
+          if __name__ == "__main__":
+              main()
+          CHECK_BYTES_PY
+          python3 "$RUNNER_TEMP/check_bytes.py"
+
+      - name: Publish over SSH
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          set +x
+          set -f
+          umask 077
+          cd "${GITHUB_WORKSPACE:?}"
+
+          if [ "${GITHUB_EVENT_NAME:-}" != "push" ] || [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "::error::This publish runs only for a push to main. A pull request does not SSH." >&2
+            exit 1
+          fi
+
+          checker="${RUNNER_TEMP:?}/check_bytes.py"
+          if [ ! -f "$checker" ]; then
+            echo "::error::Hash checker is missing. Refusing to publish." >&2
+            exit 1
+          fi
+          python3 "$checker"
+
+          missing=()
+          [ -n "${VPS_HOST:-}" ] || missing+=(VPS_HOST)
+          [ -n "${VPS_USER:-}" ] || missing+=(VPS_USER)
+          [ -n "${VPS_SSH_KEY:-}" ] || missing+=(VPS_SSH_KEY)
+          [ -n "${VPS_SSH_KNOWN_HOSTS:-}" ] || missing+=(VPS_SSH_KNOWN_HOSTS)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing GitHub Actions secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+          case "$VPS_USER" in
+            root)
+              echo "::error::VPS_USER is root. Refusing to publish." >&2
+              exit 1
+              ;;
+            signaldesk-deploy)
+              ;;
+            *)
+              echo "::error::VPS_USER must be signaldesk-deploy. Refusing to publish." >&2
+              exit 1
+              ;;
+          esac
+          case "$VPS_HOST" in
+            *[!A-Za-z0-9._-]*)
+              echo "::error::VPS_HOST contains unexpected characters. Refusing to publish." >&2
+              exit 1
+              ;;
+          esac
+          port=22
+          if [ -n "${VPS_SSH_PORT:-}" ]; then
+            case "$VPS_SSH_PORT" in
+              *[!0-9]*)
+                echo "::error::VPS_SSH_PORT must be a number when it is set." >&2
+                exit 1
+                ;;
+              *)
+                port="$VPS_SSH_PORT"
+                ;;
+            esac
+          fi
+
+          keyfile=$(mktemp)
+          known=$(mktemp)
+          trap 'rm -f "$keyfile" "$known"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | sed 's/\r$//' >"$keyfile"
+          if ! grep -q 'PRIVATE KEY' "$keyfile"; then
+            printf '%b\n' "$VPS_SSH_KEY" | sed 's/\r$//' >"$keyfile"
+          fi
+          chmod 600 "$keyfile"
+          if ! grep -q 'PRIVATE KEY' "$keyfile"; then
+            echo "::error::VPS_SSH_KEY does not look like a private key. The value was not printed." >&2
+            exit 1
+          fi
+          printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" | sed 's/\r$//' >"$known"
+          if ! grep -Eqv '^[[:space:]]*(#|$)' "$known"; then
+            echo "::error::VPS_SSH_KNOWN_HOSTS has no host key lines. The value was not printed." >&2
+            exit 1
+          fi
+          chmod 600 "$known"
+
+          srcs=(
+            gateway-source/deploy/team-ideas/gateway.py
+            deploy/live-member-tools/runtime-install.json
+            deploy/live-member-tools/deploy/member_assistant/README.md
+            deploy/live-member-tools/deploy/member_assistant/__init__.py
+            deploy/live-member-tools/deploy/member_assistant/audit_member.py
+            deploy/live-member-tools/deploy/member_assistant/install_member.py
+            deploy/live-member-tools/deploy/member_assistant/mcp_server.py
+            deploy/live-member-tools/deploy/member_assistant/member-SOUL.md
+            deploy/live-member-tools/deploy/member_assistant/member-config.yaml
+            deploy/live-member-tools/deploy/member_assistant/member_auth.py
+            deploy/live-member-tools/deploy/member_assistant/member_store.py
+            deploy/live-member-tools/deploy/member_assistant/publish_inputs.py
+            deploy/live-member-tools/deploy/member_assistant/signaldesk-member-tools.service
+            deploy/live-member-tools/deploy/member_assistant/signaldesk-member.service
+          )
+          names=(
+            gateway.py
+            runtime-install.json
+            README.md
+            __init__.py
+            audit_member.py
+            install_member.py
+            mcp_server.py
+            member-SOUL.md
+            member-config.yaml
+            member_auth.py
+            member_store.py
+            publish_inputs.py
+            signaldesk-member-tools.service
+            signaldesk-member.service
+          )
+          modes=(
+            644
+            600
+            644
+            644
+            644
+            644
+            644
+            644
+            644
+            644
+            644
+            644
+            644
+            644
+          )
+          dests=(
+            /opt/signal.sandalsrocks.com/gateway.py
+            /opt/signaldesk-member-tools/runtime-install.json
+            /opt/signaldesk-member-tools/deploy/member_assistant/README.md
+            /opt/signaldesk-member-tools/deploy/member_assistant/__init__.py
+            /opt/signaldesk-member-tools/deploy/member_assistant/audit_member.py
+            /opt/signaldesk-member-tools/deploy/member_assistant/install_member.py
+            /opt/signaldesk-member-tools/deploy/member_assistant/mcp_server.py
+            /opt/signaldesk-member-tools/deploy/member_assistant/member-SOUL.md
+            /opt/signaldesk-member-tools/deploy/member_assistant/member-config.yaml
+            /opt/signaldesk-member-tools/deploy/member_assistant/member_auth.py
+            /opt/signaldesk-member-tools/deploy/member_assistant/member_store.py
+            /opt/signaldesk-member-tools/deploy/member_assistant/publish_inputs.py
+            /opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member-tools.service
+            /opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member.service
+          )
+          install_cmds=(
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/gateway.py /opt/signal.sandalsrocks.com/gateway.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 600 /home/signaldesk-deploy/publish-stage/runtime-install.json /opt/signaldesk-member-tools/runtime-install.json'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/README.md /opt/signaldesk-member-tools/deploy/member_assistant/README.md'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/__init__.py /opt/signaldesk-member-tools/deploy/member_assistant/__init__.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/audit_member.py /opt/signaldesk-member-tools/deploy/member_assistant/audit_member.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/install_member.py /opt/signaldesk-member-tools/deploy/member_assistant/install_member.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/mcp_server.py /opt/signaldesk-member-tools/deploy/member_assistant/mcp_server.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/member-SOUL.md /opt/signaldesk-member-tools/deploy/member_assistant/member-SOUL.md'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/member-config.yaml /opt/signaldesk-member-tools/deploy/member_assistant/member-config.yaml'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/member_auth.py /opt/signaldesk-member-tools/deploy/member_assistant/member_auth.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/member_store.py /opt/signaldesk-member-tools/deploy/member_assistant/member_store.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/publish_inputs.py /opt/signaldesk-member-tools/deploy/member_assistant/publish_inputs.py'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/signaldesk-member-tools.service /opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member-tools.service'
+            '/usr/bin/sudo -n /usr/bin/install -o root -g root -m 644 /home/signaldesk-deploy/publish-stage/signaldesk-member.service /opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member.service'
+          )
+          restart_cmds=(
+            '/usr/bin/sudo -n /usr/bin/systemctl restart signaldesk-member-tools'
+            '/usr/bin/sudo -n /usr/bin/systemctl restart signal-sandalsrocks'
+          )
+
+          if [ "${#srcs[@]}" -ne 14 ] || [ "${#names[@]}" -ne 14 ] || [ "${#modes[@]}" -ne 14 ] || [ "${#dests[@]}" -ne 14 ] || [ "${#install_cmds[@]}" -ne 14 ] || [ "${#restart_cmds[@]}" -ne 2 ]; then
+            echo "::error::expected 14 installs and 2 restarts. Refusing to publish." >&2
+            exit 1
+          fi
+
+          i=0
+          while [ "$i" -lt 14 ]; do
+            expect="/usr/bin/sudo -n /usr/bin/install -o root -g root -m ${modes[$i]} /home/signaldesk-deploy/publish-stage/${names[$i]} ${dests[$i]}"
+            if [ "${install_cmds[$i]}" != "$expect" ]; then
+              echo "::error::install command does not match the allowed path for ${names[$i]}. Refusing to publish." >&2
+              exit 1
+            fi
+            case "${names[$i]}" in
+              gateway.py|runtime-install.json|README.md|__init__.py|audit_member.py|install_member.py|mcp_server.py|member-SOUL.md|member-config.yaml|member_auth.py|member_store.py|publish_inputs.py|signaldesk-member-tools.service|signaldesk-member.service)
+                ;;
+              *)
+                echo "::error::refusing unexpected stage name. Refusing to publish." >&2
+                exit 1
+                ;;
+            esac
+            case "${dests[$i]}" in
+              /opt/signal.sandalsrocks.com/gateway.py|/opt/signaldesk-member-tools/runtime-install.json|/opt/signaldesk-member-tools/deploy/member_assistant/README.md|/opt/signaldesk-member-tools/deploy/member_assistant/__init__.py|/opt/signaldesk-member-tools/deploy/member_assistant/audit_member.py|/opt/signaldesk-member-tools/deploy/member_assistant/install_member.py|/opt/signaldesk-member-tools/deploy/member_assistant/mcp_server.py|/opt/signaldesk-member-tools/deploy/member_assistant/member-SOUL.md|/opt/signaldesk-member-tools/deploy/member_assistant/member-config.yaml|/opt/signaldesk-member-tools/deploy/member_assistant/member_auth.py|/opt/signaldesk-member-tools/deploy/member_assistant/member_store.py|/opt/signaldesk-member-tools/deploy/member_assistant/publish_inputs.py|/opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member-tools.service|/opt/signaldesk-member-tools/deploy/member_assistant/signaldesk-member.service)
+                ;;
+              *)
+                echo "::error::refusing unexpected destination. Refusing to publish." >&2
+                exit 1
+                ;;
+            esac
+            if [ "${names[$i]}" = "runtime-install.json" ]; then
+              [ "${modes[$i]}" = "600" ]
+            else
+              [ "${modes[$i]}" = "644" ]
+            fi
+            case "${install_cmds[$i]}" in
+              *'*'*|*'?'*|*'['*|*'daemon-reload'*|*' systemctl '*|*'enable'*|*index.html*|*portal.env*|*flock*|*venv*|*/etc/systemd*|*/lib/systemd*)
+                echo "::error::refusing unexpected install command. Refusing to publish." >&2
+                exit 1
+                ;;
+            esac
+            i=$((i + 1))
+          done
+          for cmd in "${restart_cmds[@]}"; do
+            case "$cmd" in
+              '/usr/bin/sudo -n /usr/bin/systemctl restart signaldesk-member-tools'|'/usr/bin/sudo -n /usr/bin/systemctl restart signal-sandalsrocks')
+                ;;
+              *)
+                echo "::error::refusing unexpected restart command. Refusing to publish." >&2
+                exit 1
+                ;;
+            esac
+          done
+
+          ssh_opts=(
+            -i "$keyfile"
+            -p "$port"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=${known}"
+            -o ConnectTimeout=20
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=40
+            -o PreferredAuthentications=publickey
+            -o NumberOfPasswordPrompts=0
+          )
+          scp_opts=(
+            -i "$keyfile"
+            -P "$port"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=${known}"
+            -o ConnectTimeout=20
+            -o PreferredAuthentications=publickey
+            -o NumberOfPasswordPrompts=0
+          )
+          target="${VPS_USER}@${VPS_HOST}"
+
+          echo "Uploading 14 files to the publish stage."
+          i=0
+          while [ "$i" -lt 14 ]; do
+            /usr/bin/scp "${scp_opts[@]}" -- "${srcs[$i]}" "${target}:/home/signaldesk-deploy/publish-stage/${names[$i]}"
+            i=$((i + 1))
+          done
+
+          echo "Installing 14 paths."
+          for cmd in "${install_cmds[@]}"; do
+            /usr/bin/ssh "${ssh_opts[@]}" -- "$target" "$cmd"
+          done
+
+          echo "Restarting signaldesk-member-tools and signal-sandalsrocks."
+          for cmd in "${restart_cmds[@]}"; do
+            /usr/bin/ssh "${ssh_opts[@]}" -- "$target" "$cmd"
+          done
+
+          echo "Published 14 paths and restarted signaldesk-member-tools and signal-sandalsrocks."

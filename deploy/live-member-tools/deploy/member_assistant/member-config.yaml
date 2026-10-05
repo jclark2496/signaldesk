@@ -1,0 +1,63 @@
+_config_version: 33
+
+model:
+  provider: openai-codex
+  default: gpt-5.5
+
+fallback_providers: []
+
+agent:
+  max_turns: 6
+  gateway_timeout: 240
+  tool_use_enforcement: auto
+  task_completion_guidance: true
+  parallel_tool_call_guidance: false
+  environment_probe: false
+  coding_context: false
+  reasoning_effort: medium
+  disabled_toolsets:
+    - web
+    - browser
+    - terminal
+    - file
+    - code_execution
+    - vision
+    - image_gen
+    - video
+    - video_gen
+    - bfl
+    - tts
+    - stt
+    - skills
+    - todo
+    - memory
+    - session_search
+    - clarify
+    - delegation
+    - cronjob
+    - homeassistant
+    - computer_use
+    - messaging
+    - kanban
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+display:
+  show_reasoning: false
+  streaming: false
+  personality: concise
+
+platform_toolsets:
+  cli: []
+  whatsapp: []
+  api: []
+
+mcp_servers:
+  signaldesk:
+    url: http://127.0.0.1:8332/mcp
+    timeout: 30
+    connect_timeout: 10
+    sampling:
+      enabled: false

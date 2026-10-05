@@ -1,0 +1,61 @@
+{
+  "backup": "/var/backups/signaldesk-member-tools/20260923T005648Z",
+  "backup_inventory": [
+    {
+      "backup": "/var/backups/signaldesk-member-tools/20260923T005648Z/signaldesk-member-tools.service",
+      "path": "/etc/systemd/system/signaldesk-member-tools.service",
+      "sha256": "0478414c8e03311a27b3053f17644d9411c0234eee78c7ee95e7c9aafb874412"
+    },
+    {
+      "backup": "/var/backups/signaldesk-member-tools/20260923T005648Z/hermes-scheduled-update",
+      "path": "/usr/local/sbin/hermes-scheduled-update",
+      "sha256": "5d2498387b557b7bd780af769378d2afa5fe29de869f6b3fd168142d7cd0c09d"
+    }
+  ],
+  "installed_at": "2026-09-23T00:56:51.748401+00:00",
+  "mcp": "1.28.1",
+  "previous_venv": null,
+  "runtime_report": [
+    "3.11.15 1.28.1 FastMCP",
+    "annotated-types==0.8.0",
+    "anyio==4.15.1",
+    "attrs==26.1.0",
+    "certifi==2026.7.22",
+    "cffi==2.1.1",
+    "click==8.5.0",
+    "cryptography==50.0.1",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "idna==3.20",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "mcp==1.28.1",
+    "pycparser==3.0",
+    "pydantic==2.13.5",
+    "pydantic-core==2.46.5",
+    "pydantic-settings==2.15.0",
+    "pyjwt==2.14.0",
+    "python-dotenv==1.2.3",
+    "python-multipart==0.0.32",
+    "referencing==0.37.0",
+    "rpds-py==2026.6.3",
+    "sse-starlette==3.4.11",
+    "starlette==1.6.0",
+    "typing-extensions==4.16.0",
+    "typing-inspection==0.4.4",
+    "uvicorn==0.53.0"
+  ],
+  "source": {
+    "checker": {
+      "path": "/tmp/signaldesk-member-runtime-df3b704/check_member_tools_runtime.py",
+      "sha256": "7d768f60fd3c4405efa2ea1efcf8803e63448d9b1cc949ee75f6edbaa9a17a64"
+    },
+    "unit": {
+      "path": "/tmp/signaldesk-member-runtime-df3b704/signaldesk-member-tools.service",
+      "sha256": "6d10f74f3789b0ef81be6ca2efa0bb51e0f97158b6c9d69c8604fc70448c69fa"
+    }
+  },
+  "venv": "/opt/signaldesk-member-tools/venv"
+}
