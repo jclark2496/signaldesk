@@ -1,40 +1,31 @@
 #!/usr/bin/env bash
 # Publish one already-built Signal Desk page.
-# The only remote write is an in-place truncate of the existing docroot
-# index.html, as the deploy user. No other path is written.
+# The only remote command is the root-owned publish wrapper, run through
+# sudo with the page on stdin. The wrapper takes the refresh lock, re-embeds
+# the live feed, checks the stripped hash and renames the page into place.
+# The deploy account writes no path itself.
 # Reads GitHub Actions secrets from the environment. Does not print secret values.
 set -euo pipefail
 
 DOCROOT=/var/www/signal.sandalsrocks.com
 DEST=index.html
 PUBLISH_PATH="${DOCROOT}/${DEST}"
+PUBLISH_CMD="/usr/bin/sudo -n /usr/local/sbin/signaldesk-publish-page"
 
-# Replace bytes in an existing file. The open flags truncate that path and
-# do not create a directory entry, so a missing path fails.
-overwrite_py=$(cat <<'PY'
-import os
-import sys
+# The page without its const EMBEDDED_ lines: what a refresh never changes.
+stripped_sha() {
+  grep -v '^const EMBEDDED_' | sha256sum | awk 'NR==1 { print $1 }'
+}
 
-path = sys.argv[1]
-fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
-try:
-    while True:
-        chunk = sys.stdin.buffer.read(1024 * 1024)
-        if not chunk:
-            break
-        view = memoryview(chunk)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError("short write")
-            view = view[written:]
-finally:
-    os.close(fd)
-PY
-)
-
-overwrite_cmd() {
-  printf 'python3 -c %q %q' "$overwrite_py" "$1"
+# The wrapper prints stripped_sha256=<hex> and then "published ok".
+# Succeeds only when both are there and the hash is the expected one.
+check_publish_output() {
+  local expected=$1 output=$2 reported
+  reported=$(sed -n 's/^stripped_sha256=\([0-9a-f]\{64\}\)$/\1/p' <<<"$output")
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [ "$(grep -c '^stripped_sha256=' <<<"$output")" = 1 ] || return 1
+  [ "$reported" = "$expected" ] || return 1
+  [ "$(tail -n 1 <<<"$output")" = "published ok" ]
 }
 
 error() {
@@ -122,25 +113,33 @@ self_test() {
     VPS_SSH_KNOWN_HOSTS='example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake' \
     bash "$0" --check-secrets
 
-  live=$(mktemp -d)
-  printf 'old-bytes-that-are-longer\n' >"$live/index.html"
-  inode=$(stat -c '%i' "$live/index.html")
-  printf 'new\n' | bash -c "$(overwrite_cmd "$live/index.html")"
-  [ "$(stat -c '%i' "$live/index.html")" = "$inode" ]
-  [ "$(cat "$live/index.html")" = "new" ]
-  [ "$(find "$live" -mindepth 1 -printf '%f\n')" = "index.html" ]
-  if printf 'x\n' | bash -c "$(overwrite_cmd "$live/nope.html")" >/dev/null 2>&1; then
-    echo "write to a missing path succeeded" >&2
+  local good bad
+  good=$(printf 'a\nconst EMBEDDED_FEED = {};\nb\n' | stripped_sha)
+  [ "$good" = "$(printf 'a\nconst EMBEDDED_FEED = {"x":1};\nb\n' | stripped_sha)" ]
+  [ "$good" != "$(printf 'a\nb\nc\n' | stripped_sha)" ]
+  bad=$(printf '%064d' 0)
+  check_publish_output "$good" "$(printf 'refresh lock held\nstripped_sha256=%s\npublished ok' "$good")"
+  local case_out
+  for case_out in \
+      "$(printf 'stripped_sha256=%s\npublished ok' "$bad")" \
+      "$(printf 'stripped_sha256=%s' "$good")" \
+      "$(printf 'published ok')" \
+      "$(printf 'stripped_sha256=%s\nstripped_sha256=%s\npublished ok' "$good" "$good")" \
+      "$(printf 'stripped_sha256=%s\npublished ok\nerror' "$good")" \
+      ""; do
+    if check_publish_output "$good" "$case_out"; then
+      echo "a bad wrapper output was accepted" >&2
+      printf '%s\n' "$case_out" >&2
+      exit 1
+    fi
+  done
+  if check_publish_output "" "$(printf 'stripped_sha256=\npublished ok')"; then
+    echo "an empty expected hash was accepted" >&2
     exit 1
   fi
-  if [ -e "$live/nope.html" ]; then
-    echo "write to a missing path created a new name" >&2
-    exit 1
-  fi
-  rm -rf "$live"
 
   [ "$PUBLISH_PATH" = "/var/www/signal.sandalsrocks.com/index.html" ]
-  grep -F -q 'os.O_WRONLY | os.O_TRUNC' "$0"
+  [ "$PUBLISH_CMD" = "/usr/bin/sudo -n /usr/local/sbin/signaldesk-publish-page" ]
   grep -F -q 'branches: [main]' "$repo/.github/workflows/publish-page.yml"
   grep -F -q 'secrets.VPS_SSH_KNOWN_HOSTS' "$repo/.github/workflows/publish-page.yml"
   grep -F -q '6b4cbeca98b97061707f1a42789bf4d05871d319' "$repo/.github/workflows/publish-page.yml"
@@ -240,20 +239,27 @@ EOF
 chmod 700 "$wrapper"
 
 target="${VPS_USER}@${VPS_HOST}"
-remote_path="$PUBLISH_PATH"
-
-echo "Publishing the built page to ${PUBLISH_PATH}"
-if ! "$wrapper" "$target" "test -f $(printf '%q' "$remote_path")"; then
-  error "${DEST} is not an existing file in ${DOCROOT}. Refusing to create a new name."
+expected=$(stripped_sha <"$built")
+echo "Publishing the built page to ${PUBLISH_PATH} (stripped sha256 ${expected})"
+set +e
+publish_out=$("$wrapper" "$target" "$PUBLISH_CMD" <"$built")
+publish_status=$?
+set -e
+printf '%s\n' "$publish_out"
+if [ "$publish_status" -ne 0 ]; then
+  error "the publish wrapper failed (exit ${publish_status}). The wrapper is built to fail closed, so the live page should be unchanged; check it."
   exit 1
 fi
-"$wrapper" "$target" "$(overwrite_cmd "$remote_path")" <"$built"
-local_hash=$(sha256sum -- "$built" | awk 'NR==1 { print $1 }')
-remote_out=$("$wrapper" "$target" "sha256sum -- $(printf '%q' "$remote_path")")
-remote_hash=${remote_out%% *}
-if ! [[ "$local_hash" =~ ^[0-9a-f]{64}$ && "$remote_hash" == "$local_hash" ]]; then
-  error "hash mismatch after copying ${DEST}"
+if ! check_publish_output "$expected" "$publish_out"; then
+  error "the publish wrapper did not report stripped sha256 ${expected} and published ok"
   exit 1
 fi
+live_out=$("$wrapper" "$target" "grep -v '^const EMBEDDED_' $(printf '%q' "$PUBLISH_PATH") | sha256sum")
+live_hash=${live_out%% *}
+if [ "$live_hash" != "$expected" ]; then
+  error "live ${DEST} stripped sha256 is ${live_hash}, expected ${expected}"
+  exit 1
+fi
+"$wrapper" "$target" "grep -o 'const UI_VERSION = \"[^\"]*\"' $(printf '%q' "$PUBLISH_PATH")"
 
-echo "Published ${PUBLISH_PATH}"
+echo "Published ${PUBLISH_PATH} (live stripped sha256 ${live_hash})"
