@@ -14,6 +14,8 @@ PUBLISH = ROOT / "deploy" / "publish_built_page.sh"
 PAGE_SOURCE = "6b4cbeca98b97061707f1a42789bf4d05871d319"
 FEED_SOURCE = "307c84edd7e1173923ae0f2f672249481438ea83"
 PUBLISH_PATH = "/var/www/signal.sandalsrocks.com/index.html"
+GATEWAY_WORKFLOW = ROOT / ".github" / "workflows" / "publish-live-gateway.yml"
+PUBLISH_CMD = "/usr/bin/sudo -n /usr/local/sbin/signaldesk-publish-page"
 
 import deploy.build_signaldesk_page as build_mod  # noqa: E402
 
@@ -42,9 +44,19 @@ class PublishBuiltPageTests(unittest.TestCase):
             self.assertIn(f"secrets.{name}", self.workflow)
         self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", self.workflow)
         self.assertNotIn("root@", self.workflow)
+        self.assertNotIn("sudo", self.workflow)
+        # The one sudo call is the root-owned publish wrapper, with no arguments.
+        sudo_lines = [
+            line for line in self.publish.splitlines()
+            if "sudo" in line and not line.lstrip().startswith("#")
+        ]
+        self.assertTrue(sudo_lines)
+        for line in sudo_lines:
+            self.assertIn(PUBLISH_CMD + '"', line)
+        self.assertIn(f'PUBLISH_CMD="{PUBLISH_CMD}"', self.publish)
+        self.assertIn('"$wrapper" "$target" "$PUBLISH_CMD" <"$built"', self.publish)
         for text, label in ((self.workflow, "workflow"), (self.publish, "publish script")):
             with self.subTest(label=label):
-                self.assertNotIn("sudo", text)
                 self.assertNotIn("systemctl", text)
                 self.assertNotIn("chown", text)
                 self.assertNotIn("rsync", text)
@@ -56,11 +68,27 @@ class PublishBuiltPageTests(unittest.TestCase):
                 self.assertNotIn("signals.json", text)
                 self.assertNotIn("pattern_stats.json", text)
                 self.assertNotIn("roster_review.json", text)
-        self.assertNotIn("O_CREAT", self.publish)
-        self.assertIn("os.O_WRONLY | os.O_TRUNC", self.publish)
+        for text in ("O_CREAT", "O_TRUNC", "os.open", "install ", "publish-stage", "refresh.lock", " mv "):
+            with self.subTest(text=text):
+                self.assertNotIn(text, self.publish)
+        self.assertIn("check_publish_output", self.publish)
+        self.assertIn("stripped_sha256=", self.publish)
         self.assertIn("refusing to publish a file outside RUNNER_TEMP", self.publish)
         self.assertIn(PUBLISH_PATH, self.publish)
         self.assertIn("VPS_USER must be the dedicated deploy account, not root.", self.publish)
+
+    def test_gateway_workflow_runs_only_when_its_inputs_change(self):
+        gateway = GATEWAY_WORKFLOW.read_text()
+        on_block = gateway.split("\non:\n", 1)[1].split("\nconcurrency:", 1)[0]
+        for event in ("push", "pull_request"):
+            with self.subTest(event=event):
+                block = on_block.split(f"  {event}:\n", 1)[1].split("\n  pull_request:", 1)[0]
+                self.assertIn("branches: [main]", block)
+                self.assertIn("paths:", block)
+                self.assertIn("- .github/workflows/publish-live-gateway.yml", block)
+                self.assertIn("- deploy/live-member-tools/**", block)
+                self.assertNotIn("deploy/publish_built_page.sh", block)
+                self.assertNotIn("publish-page.yml", block)
 
     def test_embed_preserves_json_values_and_leaves_the_page_body(self):
         page = (

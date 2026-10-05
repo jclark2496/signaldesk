@@ -6,9 +6,11 @@ name: Publish built page
 # The embed step is embed_signaldesk_data.py from the page-source commit.
 # The prebuilt HTML at 307c84e is not what gets copied.
 #
-# The only remote write is /var/www/signal.sandalsrocks.com/index.html.
-# The gateway, member tools, and the other docroot files stay unpublished.
-# No unit is restarted.
+# The only remote write is /var/www/signal.sandalsrocks.com/index.html, made by
+# the root-owned wrapper /usr/local/sbin/signaldesk-publish-page (page on
+# stdin). The wrapper takes the refresh lock, re-embeds the live feed and checks
+# the stripped hash. The gateway, member tools, and the other docroot files
+# stay unpublished. No unit is restarted.
 #
 # Secrets (names only; values stay in GitHub):
 #   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_SSH_KNOWN_HOSTS

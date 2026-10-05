@@ -24,6 +24,9 @@ name: Publish live gateway and member-tools
 # The .service files are copied into that tree only. They are not copied to
 # /etc/systemd or /lib/systemd. Nothing is daemon-reloaded or enabled.
 #
+# It runs only when this workflow file (the gateway pin) or the member-tools
+# tree changes, so a page-only push restarts nothing.
+#
 # Only after every install succeeds, restart signaldesk-member-tools and
 # signal-sandalsrocks. No other unit is restarted.
 #
@@ -35,8 +38,14 @@ name: Publish live gateway and member-tools
 on:
   push:
     branches: [main]
+    paths:
+      - .github/workflows/publish-live-gateway.yml
+      - deploy/live-member-tools/**
   pull_request:
     branches: [main]
+    paths:
+      - .github/workflows/publish-live-gateway.yml
+      - deploy/live-member-tools/**
 
 concurrency:
   group: publish-live-gateway-${{ github.ref }}
