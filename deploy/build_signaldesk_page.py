@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the Signal Desk page by embedding a frozen feed into the pinned UI.
 
-The page source is web/index.html at 06ee7634 (UI 2.33.3-week).
+The page source is web/index.html at 6b4cbeca (UI 2.33.4-week).
 The feed and pattern stats are the payload already embedded in
 307c84e's web/index.html. This script copies those JSON bytes into a
 temporary directory and runs that commit's embed_signaldesk_data.py.
@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 
-PAGE_SOURCE = "06ee76346391896ee4011a8ae9ed93690bee0ff4"
+PAGE_SOURCE = "6b4cbeca98b97061707f1a42789bf4d05871d319"
 FEED_SOURCE = "307c84edd7e1173923ae0f2f672249481438ea83"
-PAGE_UI_VERSION = "2.33.3-week"
+PAGE_UI_VERSION = "2.33.4-week"
 FROZEN_UI_VERSION = "2.29.1-week"
 FEED_GENERATED_AT = "2026-10-03T03:31:07.959437+00:00"
 STATS_GENERATED_AT = "2026-10-03T03:31:19.633620+00:00"

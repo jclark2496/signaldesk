@@ -143,7 +143,7 @@ self_test() {
   grep -F -q 'os.O_WRONLY | os.O_TRUNC' "$0"
   grep -F -q 'branches: [main]' "$repo/.github/workflows/publish-page.yml"
   grep -F -q 'secrets.VPS_SSH_KNOWN_HOSTS' "$repo/.github/workflows/publish-page.yml"
-  grep -F -q '06ee76346391896ee4011a8ae9ed93690bee0ff4' "$repo/.github/workflows/publish-page.yml"
+  grep -F -q '6b4cbeca98b97061707f1a42789bf4d05871d319' "$repo/.github/workflows/publish-page.yml"
   grep -F -q '307c84edd7e1173923ae0f2f672249481438ea83' "$repo/.github/workflows/publish-page.yml"
   grep -F -q 'embed_signaldesk_data.py' "$repo/.github/workflows/publish-page.yml"
   grep -F -q '/var/www/signal.sandalsrocks.com/index.html' "$repo/.github/workflows/publish-page.yml"
