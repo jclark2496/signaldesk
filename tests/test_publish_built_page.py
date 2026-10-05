@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "publish-page.yml"
 BUILD = ROOT / "deploy" / "build_signaldesk_page.py"
 PUBLISH = ROOT / "deploy" / "publish_built_page.sh"
-PAGE_SOURCE = "06ee76346391896ee4011a8ae9ed93690bee0ff4"
+PAGE_SOURCE = "6b4cbeca98b97061707f1a42789bf4d05871d319"
 FEED_SOURCE = "307c84edd7e1173923ae0f2f672249481438ea83"
 PUBLISH_PATH = "/var/www/signal.sandalsrocks.com/index.html"
 
@@ -65,7 +65,7 @@ class PublishBuiltPageTests(unittest.TestCase):
     def test_embed_preserves_json_values_and_leaves_the_page_body(self):
         page = (
             '<html>\n'
-            'const UI_VERSION = "2.33.3-week";\n'
+            'const UI_VERSION = "2.33.4-week";\n'
             'const EMBEDDED_FEED = {"generated_at":"old","data":{}};\n'
             'const EMBEDDED_PATTERN_STATS = {"generated_at":"old"};\n'
             '<p>keep</p>\n'
@@ -92,7 +92,7 @@ class PublishBuiltPageTests(unittest.TestCase):
                 page_path, frozen_path, ROOT / "embed_signaldesk_data.py", out
             )
             built = out.read_text(encoding="utf-8")
-        self.assertEqual(summary["ui_version"], "2.33.3-week")
+        self.assertEqual(summary["ui_version"], "2.33.4-week")
         self.assertEqual(
             build_mod.assignment_value(built, "EMBEDDED_FEED"),
             frozen_feed,
@@ -149,7 +149,7 @@ class PublishBuiltPageTests(unittest.TestCase):
         self.assertEqual(summary["candidate_count"], 36)
         self.assertEqual(summary["feed_generated_at"], "2026-10-03T03:31:07.959437+00:00")
         self.assertEqual(summary["pattern_generated_at"], "2026-10-03T03:31:19.633620+00:00")
-        self.assertEqual(summary["ui_version"], "2.33.3-week")
+        self.assertEqual(summary["ui_version"], "2.33.4-week")
         self.assertEqual(summary["publish_path"], PUBLISH_PATH)
         self.assertEqual(check["feed_source"], FEED_SOURCE)
         self.assertEqual(check["page_source"], PAGE_SOURCE)
