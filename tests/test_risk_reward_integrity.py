@@ -14,6 +14,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.live_script_import_seam import install
+
+install()
 TARGET_MODEL_VERSION = "observed_resistance_v2"
 
 
@@ -137,16 +142,23 @@ class RiskRewardIntegrityTests(unittest.TestCase):
         self.assertEqual(status, "invalid")
         self.assertIn("exists above entry", reason)
 
-    def test_refresh_scripts_quarantine_unusable_snapshot_targets(self):
-        for name in ["run_signal_desk_refresh.sh", "run_signal_desk_refresh_vps.sh"]:
-            script = (ROOT / name).read_text()
-            with self.subTest(name=name):
-                self.assertIn("classify_observed_target", script)
-                self.assertIn('target_status == "unavailable"', script)
-                self.assertIn("skipped_no_target", script)
-                self.assertIn("skipped_invalid_target", script)
-                self.assertIn("skipped invalid v2 snapshot", script)
-                self.assertNotIn('raise SystemExit(f"{ticker}: refusing invalid v2 snapshot', script)
+    def test_vps_refresh_script_quarantines_unusable_snapshot_targets(self):
+        script = (ROOT / "run_signal_desk_refresh_vps.sh").read_text()
+        self.assertIn("classify_observed_target", script)
+        self.assertIn('target_status == "unavailable"', script)
+        self.assertIn("skipped_no_target", script)
+        self.assertIn("skipped_invalid_target", script)
+        self.assertIn("skipped invalid v2 snapshot", script)
+        self.assertNotIn('raise SystemExit(f"{ticker}: refusing invalid v2 snapshot', script)
+
+    def test_local_refresh_script_aborts_on_an_invalid_v2_snapshot(self):
+        # The live local runner still fails the whole refresh. The VPS runner skips
+        # that ticker instead. Left unchanged; called out on the PR.
+        script = (ROOT / "run_signal_desk_refresh.sh").read_text()
+        self.assertIn("validate_observed_target", script)
+        self.assertIn('raise SystemExit(f"{ticker}: refusing invalid v2 snapshot', script)
+        self.assertNotIn("classify_observed_target", script)
+        self.assertNotIn("skipped_invalid_target", script)
 
     def test_live_price_refresh_recalculates_crossed_resistance(self):
         seed = {

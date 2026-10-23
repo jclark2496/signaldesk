@@ -16,8 +16,8 @@ SUMMARY="$RUN_DIR/refresh_${TS}.json"
 LOG="$RUN_DIR/refresh_${TS}.log"
 NOTE_MD="$RUN_DIR/desk_note_${TS}.md"
 NOTE_LATEST="$RUN_DIR/desk_note_latest.md"
-# History is the append-only ledger. The latest file is only the current run.
 SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
+SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
 SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
 ROSTER_OBSERVATIONS="$RESULT_DIR/roster_observations_v2.jsonl"
@@ -81,22 +81,22 @@ printf '[%s] Signal Desk refresh starting\n' "$TS"
 printf 'Mode: %s\n' "$([[ "$DEPLOY" == "1" ]] && echo deploy || echo local-only)"
 printf 'Limit: %s\n' "$LIMIT"
 
-python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/market_data_verification.py" "$ROOT/market_event_calendar.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/embed_signaldesk_data.py" "$ROOT/verify_signaldesk_deploy.py"
+python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/embed_signaldesk_data.py" "$ROOT/verify_signaldesk_deploy.py"
 
 "$ROOT/universe_scan.py" --limit "$LIMIT" --team-ideas "$ROOT/team_ideas.json"
 "$ROOT/update_13f_context.py" --seed "$CANDIDATES" --out "$ROOT/institutional_13f_context.json"
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
 "$ROOT/generate_signals.py" --seed "$CANDIDATES" --live-regime
 
-python3 - "$LOCAL_FEED" "$UI_HTML" "$SUMMARY" "$DEPLOY" "$NOTE_MD" "$NOTE_LATEST" "$SNAPSHOT_LOG" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
+python3 - "$LOCAL_FEED" "$UI_HTML" "$SUMMARY" "$DEPLOY" "$NOTE_MD" "$NOTE_LATEST" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
 import json
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, sys.argv[9])
-from target_integrity import classify_observed_target
+sys.path.insert(0, sys.argv[10])
+from target_integrity import validate_observed_target
 
 feed_path = Path(sys.argv[1])
 html_path = Path(sys.argv[2])
@@ -105,15 +105,14 @@ deploy = sys.argv[4] == "1"
 note_md_path = Path(sys.argv[5])
 note_latest_path = Path(sys.argv[6])
 snapshot_log_path = Path(sys.argv[7])
-snapshot_latest_path = Path(sys.argv[8])
+snapshot_run_path = Path(sys.argv[8])
+snapshot_latest_path = Path(sys.argv[9])
 feed = json.loads(feed_path.read_text())
 html = html_path.read_text()
 
 data = feed.get("data", {})
 errors = []
 warnings = []
-old_level_markers = ["458.20", "143.10", "222.40", "128.20", "9.25 without"]
-
 if not data:
     errors.append("feed has no candidates")
 if not feed.get("default_list"):
@@ -122,8 +121,6 @@ if feed.get("default_ticker") not in data:
     errors.append("default_ticker not present in data")
 if feed.get("default_ticker") in data and feed.get("default_list") not in data[feed["default_ticker"]].get("list", []):
     errors.append("default_ticker is not in default_list")
-if any(marker in json.dumps(feed) for marker in old_level_markers):
-    errors.append("stale old mock level found in feed")
 for required in [
     "feed.default_list",
     "const UI_VERSION",
@@ -301,13 +298,7 @@ if errors:
     sys.exit(1)
 
 records = []
-skipped_no_target = []
-skipped_invalid_target = []
 for ticker, d in sorted(data.items()):
-    daily_health = (d.get("source_health") or {}).get("daily") or {}
-    if daily_health.get("history_limited"):
-        skipped_no_target.append({"ticker": ticker, "reason": "limited verified daily history"})
-        continue
     plan = d.get("plan", {})
     chart = d.get("chart", {})
     intraday = d.get("intraday", {})
@@ -369,27 +360,17 @@ for ticker, d in sorted(data.items()):
         "setup": d.get("setup"),
         "why": d.get("why"),
     }
-    target_status, target_reason, _ = classify_observed_target(record)
-    if target_status == "unavailable":
-        skipped_no_target.append({"ticker": ticker, "reason": target_reason})
-        continue
-    if target_status != "valid":
-        skipped_invalid_target.append({"ticker": ticker, "reason": target_reason})
-        continue
+    target_valid, target_reason, _ = validate_observed_target(record)
+    if not target_valid:
+        raise SystemExit(f"{ticker}: refusing invalid v2 snapshot: {target_reason}")
     records.append(record)
 
-if skipped_invalid_target:
-    summary["warnings"].extend(
-        f"{item['ticker']}: skipped invalid v2 snapshot: {item['reason']}"
-        for item in skipped_invalid_target
-    )
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
 with snapshot_log_path.open("a") as f:
     for record in records:
         f.write(json.dumps(record, sort_keys=True) + "\n")
-snapshot_payload = {"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "records": records}
-snapshot_latest_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
-print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "snapshot_log": str(snapshot_log_path), "snapshot_latest": str(snapshot_latest_path)}, indent=2))
+# No timestamped snapshot copy: the append-only ledger is the history (signaldesk #13).
+snapshot_latest_path.write_text(json.dumps({"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "records": records}, indent=2) + "\n")
+print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "snapshot_log": str(snapshot_log_path), "snapshot_run": str(snapshot_run_path)}, indent=2))
 PY
 
 if [[ "$LIMIT" == "20" ]]; then

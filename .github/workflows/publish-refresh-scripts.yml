@@ -1,0 +1,102 @@
+name: Publish refresh scripts
+
+# A pull request runs the refresh-script tests and does not SSH.
+# A push to main, after those tests pass, backs up the four live files and
+# installs only these paths:
+#   /opt/signal-desk-data/run_signal_desk_refresh.sh
+#   /opt/signal-desk-data/run_signal_desk_refresh_vps.sh
+#   /opt/signal-desk-data/update_pattern_stats.py
+#   /opt/signal-desk-data/update_signal_outcomes.py
+# Backups go under the deploy user's home. Results, feeds, env files, and the
+# web root are not written. No unit is restarted.
+#
+# Secrets (names only; values stay in GitHub), the same names as the page and
+# gateway workflows:
+#   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_SSH_KNOWN_HOSTS
+# Optional: VPS_SSH_PORT (unset means 22).
+# VPS_USER=root is refused. The SSH account must be signaldesk-deploy.
+# sudo must allow the four exact install commands in
+# deploy/publish_refresh_scripts.sh. A sudo refusal publishes nothing further
+# and leaves the backups already taken.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-refresh-scripts.yml
+      - deploy/publish_refresh_scripts.sh
+      - run_signal_desk_refresh.sh
+      - run_signal_desk_refresh_vps.sh
+      - update_pattern_stats.py
+      - update_signal_outcomes.py
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-refresh-scripts.yml
+      - deploy/publish_refresh_scripts.sh
+      - run_signal_desk_refresh.sh
+      - run_signal_desk_refresh_vps.sh
+      - update_pattern_stats.py
+      - update_signal_outcomes.py
+      - tests/live_script_import_seam.py
+      - tests/test_result_archive_retention.py
+      - tests/test_outcome_calibration.py
+      - tests/test_risk_reward_integrity.py
+      - tests/test_live_outcome_model.py
+      - tests/test_signaldesk_refresh_timer.py
+      - tests/test_publish_refresh_scripts.py
+      - tests/test_publish_built_page.py
+
+concurrency:
+  group: publish-refresh-scripts-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the refresh scripts and the publish guard
+        run: |
+          python3 -m py_compile update_pattern_stats.py update_signal_outcomes.py
+          bash -n run_signal_desk_refresh.sh run_signal_desk_refresh_vps.sh deploy/publish_refresh_scripts.sh
+          python3 -m unittest \
+            tests.test_result_archive_retention \
+            tests.test_outcome_calibration \
+            tests.test_risk_reward_integrity \
+            tests.test_live_outcome_model \
+            tests.test_signaldesk_refresh_timer \
+            tests.test_roster_review_pipeline \
+            tests.test_publish_refresh_scripts \
+            tests.test_publish_built_page \
+            -v
+          bash deploy/publish_refresh_scripts.sh --self-test
+          bash deploy/publish_built_page.sh --self-test
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Publish the four scripts over SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+        run: bash deploy/publish_refresh_scripts.sh

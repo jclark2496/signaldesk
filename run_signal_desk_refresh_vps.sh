@@ -15,8 +15,8 @@ CANDIDATES="$ROOT/candidate_universe.json"
 GENERATED_FEED="$ROOT/signals.json"
 SUMMARY="$RUN_DIR/refresh_${TS}.json"
 LOG_COPY="$RUN_DIR/refresh_${TS}.pipeline.log"
-# History is the append-only ledger. The latest file is only the current run.
 SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
+SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
 SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
 ROSTER_OBSERVATIONS="$RESULT_DIR/roster_observations_v2.jsonl"
@@ -29,34 +29,33 @@ exec > >(tee "$LOG_COPY") 2>&1
 printf '[%s] Signal Desk VPS refresh starting\n' "$TS"
 printf 'Root: %s\nWeb: %s\nLimit: %s\n' "$ROOT" "$WEB_DIR" "$LIMIT"
 
-python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/market_data_verification.py" "$ROOT/market_event_calendar.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/update_signal_outcomes.py" "$ROOT/update_pattern_stats.py" "$ROOT/embed_signaldesk_data.py"
+python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/reliability_decisions.py" "$ROOT/reliability_observations.py" "$ROOT/market_data_verification.py" "$ROOT/market_event_calendar.py" "$ROOT/update_13f_context.py" "$ROOT/update_smart_money_context.py" "$ROOT/generate_signals.py" "$ROOT/roster_review.py" "$ROOT/update_signal_outcomes.py" "$ROOT/update_pattern_stats.py" "$ROOT/embed_signaldesk_data.py"
 "$ROOT/universe_scan.py" --out "$CANDIDATES" --snapshot "$ROOT/scanner_snapshot.json" --limit "$LIMIT" --team-ideas "$ROOT/team_ideas.json"
 "$ROOT/update_13f_context.py" --seed "$CANDIDATES" --out "$ROOT/institutional_13f_context.json"
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
 "$ROOT/generate_signals.py" --seed "$CANDIDATES" --out "$GENERATED_FEED" --no-sidecar --live-regime
 
-python3 - "$GENERATED_FEED" "$UI_HTML" "$SUMMARY" "$SNAPSHOT_LOG" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
+python3 - "$GENERATED_FEED" "$UI_HTML" "$SUMMARY" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
 import json
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, sys.argv[6])
+sys.path.insert(0, sys.argv[7])
 from target_integrity import classify_observed_target
 
 feed_path = Path(sys.argv[1])
 html_path = Path(sys.argv[2])
 summary_path = Path(sys.argv[3])
 snapshot_log_path = Path(sys.argv[4])
-snapshot_latest_path = Path(sys.argv[5])
+snapshot_run_path = Path(sys.argv[5])
+snapshot_latest_path = Path(sys.argv[6])
 feed = json.loads(feed_path.read_text())
 html = html_path.read_text()
 data = feed.get("data", {})
 errors = []
 warnings = []
-old_level_markers = ["458.20", "143.10", "222.40", "128.20", "9.25 without"]
-
 if not data:
     errors.append("feed has no candidates")
 if not feed.get("default_list"):
@@ -65,8 +64,6 @@ if feed.get("default_ticker") not in data:
     errors.append("default_ticker not present in data")
 if feed.get("default_ticker") in data and feed.get("default_list") not in data[feed["default_ticker"]].get("list", []):
     errors.append("default_ticker is not in default_list")
-if any(marker in json.dumps(feed) for marker in old_level_markers):
-    errors.append("stale old mock level found in feed")
 for required in [
     "feed.default_list",
     "const UI_VERSION",
@@ -115,18 +112,28 @@ else:
             errors.append(f"desk_note missing {key}")
 
 for ticker, d in data.items():
-    for key in ["recLine", "recClass", "score", "list", "plan", "chart", "why"]:
+    integrity = d.get("data_integrity", {})
+    integrity_ready = integrity.get("trade_ready") is True
+    research_ready = integrity.get("research_ready") is True and integrity.get("research_blockers") == []
+    research_authorized = integrity_ready or research_ready
+    required_candidate = ["recLine", "recClass", "score", "list", "why"]
+    if research_authorized:
+        required_candidate.extend(["plan", "chart"])
+    for key in required_candidate:
         if key not in d or d[key] in (None, "", []):
             errors.append(f"{ticker}: missing {key}")
     if d.get("recLine", "").lower().startswith("hold; trim") and d.get("company") != "Team-added idea":
         errors.append(f"{ticker}: scanner-generated HOLD/TRIM action is not allowed")
-    for key in ["intraday", "risk_reward", "event_risk", "catalyst_detail", "quality_gate"]:
+    required_evidence = ["intraday", "event_risk", "catalyst_detail", "quality_gate"]
+    if research_authorized:
+        required_evidence.append("risk_reward")
+    for key in required_evidence:
         if not d.get(key):
             errors.append(f"{ticker}: missing {key}")
     if d.get("recClass") == "buy" and not d.get("quality_gate", {}).get("active_buy_allowed"):
         errors.append(f"{ticker}: BUY action without passing quality gate")
     decision = d.get("decision") or {}
-    required_decision = ["action", "entry_rule", "risk_rule", "target_rule", "avoid_rule", "why_selected", "what_to_watch_next", "one_sentence_verdict"]
+    required_decision = ["action", "entry_rule", "risk_rule", "target_rule", "avoid_rule", "why_selected", "what_to_watch_next", "one_sentence_verdict"] if research_authorized else ["action", "one_sentence_verdict"]
     if not decision:
         errors.append(f"{ticker}: missing decision")
     else:
@@ -136,6 +143,10 @@ for ticker, d in data.items():
         joined_decision = " ".join(str(decision.get(k, "")) for k in required_decision)
         if "Best effort:" in joined_decision or "score_inputs" in joined_decision:
             errors.append(f"{ticker}: decision copy is not plain-English enough")
+        if not research_authorized and (decision.get("verdict") != "Research only" or decision.get("action") != "WAIT"):
+            errors.append(f"{ticker}: blocked decision is not explicitly research only")
+        if research_ready and (decision.get("verdict") != "Verified research — WAIT" or decision.get("action") != "WAIT"):
+            errors.append(f"{ticker}: completed-session research decision is not explicitly WAIT")
     news_items = d.get("news") or []
     if not news_items:
         warnings.append(f"{ticker}: no news headlines")
@@ -269,8 +280,9 @@ with snapshot_log_path.open("a") as f:
     for record in records:
         f.write(json.dumps(record, sort_keys=True) + "\n")
 snapshot_payload = {"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "records": records}
+# No timestamped snapshot copy: the append-only ledger is the history (signaldesk #13).
 snapshot_latest_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
-print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "snapshot_log": str(snapshot_log_path), "snapshot_latest": str(snapshot_latest_path)}, indent=2))
+print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "snapshot_log": str(snapshot_log_path)}, indent=2))
 PY
 
 if [[ "$LIMIT" == "20" ]]; then

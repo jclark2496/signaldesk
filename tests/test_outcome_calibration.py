@@ -8,6 +8,17 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.live_script_import_seam import install
+
+install()
+
+
+def fills(**fields):
+    row = {"outcome_model_version": "fills_v2"}
+    row.update(fields)
+    return row
 
 
 def load_module(name: str, path: Path):
@@ -64,11 +75,12 @@ class OutcomeCalibrationTests(unittest.TestCase):
 
     def test_r_expectancy_excludes_ambiguous_and_never_triggered(self):
         rows = [
-            {"outcome_label": "target1_hit", "r_to_target1": 2.0, "bars_to_trigger": 1, "bars_trigger_to_resolution": 2},
-            {"outcome_label": "target2_hit", "r_to_target2": 4.0, "bars_to_trigger": 0, "bars_trigger_to_resolution": 3},
-            {"outcome_label": "stopped_out", "bars_to_trigger": 2, "bars_trigger_to_resolution": 1},
-            {"outcome_label": "ambiguous_same_day_touch", "r_to_target1": 2.0},
+            fills(outcome_label="target1_hit", realized_r=2.0, bars_to_trigger=1, bars_trigger_to_resolution=2),
+            fills(outcome_label="target2_hit", realized_r=4.0, bars_to_trigger=0, bars_trigger_to_resolution=3),
+            fills(outcome_label="stopped_out", realized_r=-1.0, bars_to_trigger=2, bars_trigger_to_resolution=1),
+            fills(outcome_label="ambiguous_same_day_touch", realized_r=None),
             {"outcome_label": "never_triggered"},
+            {"outcome_label": "target1_hit", "r_to_target1": 9.0},
         ]
 
         summary = self.stats.bucket_summary("test", rows)
@@ -81,7 +93,7 @@ class OutcomeCalibrationTests(unittest.TestCase):
 
     def test_expectancy_guardrail_requires_twenty_unambiguous_outcomes(self):
         rows = [
-            {"outcome_label": "target1_hit", "r_to_target1": 2.0, "generated_at": "2026-08-01T15:00:00+00:00"}
+            fills(outcome_label="target1_hit", realized_r=2.0, generated_at="2026-08-01T15:00:00+00:00")
             for _ in range(20)
         ]
 
@@ -93,11 +105,11 @@ class OutcomeCalibrationTests(unittest.TestCase):
     def test_calibration_requires_fifty_completed_outcomes_across_twenty_dates(self):
         start = datetime(2026, 6, 1, 15, tzinfo=timezone.utc)
         rows = [
-            {
-                "outcome_label": "target1_hit" if index % 2 == 0 else "stopped_out",
-                "r_to_target1": 2.0,
-                "generated_at": (start + timedelta(days=index % 20)).isoformat(),
-            }
+            fills(
+                outcome_label="target1_hit" if index % 2 == 0 else "stopped_out",
+                realized_r=2.0 if index % 2 == 0 else -1.0,
+                generated_at=(start + timedelta(days=index % 20)).isoformat(),
+            )
             for index in range(50)
         ]
 
@@ -111,7 +123,7 @@ class OutcomeCalibrationTests(unittest.TestCase):
     def test_pending_dates_do_not_satisfy_calibration_diversity(self):
         start = datetime(2026, 6, 1, 15, tzinfo=timezone.utc)
         rows = [
-            {"outcome_label": "target1_hit", "r_to_target1": 2.0, "generated_at": start.isoformat()}
+            fills(outcome_label="target1_hit", realized_r=2.0, generated_at=start.isoformat())
             for _ in range(50)
         ]
         rows.extend(
@@ -138,21 +150,22 @@ class OutcomeCalibrationTests(unittest.TestCase):
         rows = []
         for index in range(50):
             generated_at = (start + timedelta(days=index % 20)).isoformat()
-            rows.append({
-                "ticker": f"WIN{index}",
-                "lists": ["swing"],
-                "setup": "Trend continuation",
-                "outcome_label": "target1_hit",
-                "r_to_target1": 2.0,
-                "generated_at": generated_at,
-            })
-            rows.append({
-                "ticker": f"LOSS{index}",
-                "lists": ["swing"],
-                "setup": "Reclaim / gap-and-hold",
-                "outcome_label": "stopped_out",
-                "generated_at": generated_at,
-            })
+            rows.append(fills(
+                ticker=f"WIN{index}",
+                lists=["swing"],
+                setup="Trend continuation",
+                outcome_label="target1_hit",
+                realized_r=2.0,
+                generated_at=generated_at,
+            ))
+            rows.append(fills(
+                ticker=f"LOSS{index}",
+                lists=["swing"],
+                setup="Reclaim / gap-and-hold",
+                outcome_label="stopped_out",
+                realized_r=-1.0,
+                generated_at=generated_at,
+            ))
 
         stats = self.stats.build_stats(rows)
 
