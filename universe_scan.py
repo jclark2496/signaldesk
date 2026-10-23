@@ -10,18 +10,23 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, time as datetime_time, timedelta, timezone
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from statistics import mean
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from corporate_action_integrity import reconcile_corporate_actions
 from market_event_calendar import fetch_earnings_window, fetch_split_window, normalize_split_ratio, ticker_calendar
 from market_data_verification import fetch_daily_history
+from next_open_plans import is_session, last_completed_session, sessions_through
+from reliability_decisions import build_decision_run, record_decision_run
+from reliability_observations import XNYS_EARLY_CLOSES
 from target_integrity import TARGET_MODEL_VERSION
 
 ROOT = Path(__file__).resolve().parent
@@ -29,9 +34,22 @@ DEFAULT_OUT = ROOT / "candidate_universe.json"
 DEFAULT_SNAPSHOT = ROOT / "universe_scan_snapshot.json"
 DEFAULT_TEAM_IDEAS = ROOT / "team_ideas.json"
 DEFAULT_DESK_ROSTER = ROOT / "desk_roster.json"
+DEFAULT_RELIABILITY_LEDGER = ROOT / "results" / "reliability_decisions_v1.jsonl"
+DEFAULT_RELIABILITY_LATEST = ROOT / "results" / "reliability_decisions_v1_latest.json"
+# The locked VPS runner cannot pass a new argument, so the Watch list path comes from the environment.
+DEFAULT_WATCH_LIST = Path(os.environ.get("SIGNAL_DESK_WATCH_LIST", str(ROOT / "watch_list.json")))
+WATCH_STALE_SESSIONS = 3  # a list more than this many XNYS sessions behind the latest completed one is not used
+WATCH_LIST_SIZE = 10
 TEAM_IDEA_TICKER = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+# The main verification budget with no Team Ideas: 15 Core + 5 On Deck + 2 spares. The run itself uses
+# verification_budget(), which grows by one per followed stock.
 NASDAQ_CANDIDATE_VERIFICATION_BUDGET = 22
 VERIFIED_DAILY_MIN_BARS = 50
+RELIABILITY_FEATURE_KEYS = (
+    "instrument_type", "price", "prev_close", "day_change_pct", "rel_volume",
+    "volume", "avg_volume", "sma10", "sma20", "sma50", "atr14", "hi10",
+    "lo10", "hi20", "lo20", "hi60", "change_5d_pct", "above_20d", "above_50d",
+)
 
 STARTER_UNIVERSE = [
     # Mega / liquid tech
@@ -52,7 +70,7 @@ SECTOR_MAP = {
     "TSLA":"auto_ev","RIVN":"auto_ev","LCID":"auto_ev",
     "COIN":"crypto_beta","MSTR":"crypto_beta","HOOD":"fintech","SOFI":"fintech","AFRM":"fintech","UPST":"fintech","XYZ":"fintech","PYPL":"fintech",
     "SHOP":"software","ROKU":"software","UBER":"software","LYFT":"software","DKNG":"software","RBLX":"software",
-    "JPM":"fintech","BAC":"fintech","GS":"fintech","XOM":"energy","CVX":"energy","OXY":"energy","LLY":"healthcare","UNH":"healthcare","MRNA":"healthcare","PFE":"healthcare","BA":"industrials","CAT":"industrials","DE":"industrials","GE":"industrials","SPCX":"industrials","NKE":"consumer","WMT":"consumer","COST":"consumer","DIS":"consumer",
+    "JPM":"banks","BAC":"banks","GS":"banks","XOM":"energy","CVX":"energy","OXY":"energy","LLY":"healthcare","UNH":"healthcare","MRNA":"healthcare","PFE":"healthcare","BA":"industrials","CAT":"industrials","DE":"industrials","GE":"industrials","SPCX":"industrials","NKE":"consumer_discretionary","WMT":"consumer_staples","COST":"consumer_staples","DIS":"consumer_discretionary",
 }
 
 COMPANY = {
@@ -118,6 +136,46 @@ def load_desk_roster(path: Path) -> dict[str, Any]:
     if not isinstance(on_deck_limit, int) or isinstance(on_deck_limit, bool) or not 0 <= on_deck_limit <= 20:
         raise ValueError("Desk roster on_deck_limit must be an integer from 0 to 20")
     return {"version": 1, "core": core, "on_deck_limit": on_deck_limit}
+
+
+def load_watch_list(path: Path, now: datetime) -> dict[str, Any]:
+    """The nightly Watch list, or none: a missing, unreadable or stale list carries no names."""
+    empty = {"state": "missing", "session_date": None, "stocks": [], "arrivals": []}
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(payload, dict) or not isinstance(payload.get("stocks"), list):
+        return empty
+    stocks = [
+        s for s in payload["stocks"]
+        if isinstance(s, dict) and TEAM_IDEA_TICKER.fullmatch(str(s.get("ticker", "")))
+    ]
+    session = payload.get("session_date")
+    try:
+        listed = date.fromisoformat(session) if isinstance(session, str) else None
+    except ValueError:
+        listed = None
+    # watch_scan always writes an XNYS session date; anything else is not our list.
+    if listed is None or not is_session(listed):
+        return empty
+    raw_arrivals = payload.get("arrivals")
+    latest = last_completed_session(now)
+    # sessions_through includes both ends, so a list for the session before the latest is 1 behind.
+    behind = len(sessions_through(listed, latest)) - 1 if latest and listed <= latest else 0
+    if behind > WATCH_STALE_SESSIONS:
+        return {"state": "stale", "session_date": session, "stocks": [], "arrivals": []}
+    return {
+        "state": "ok",
+        "session_date": session,
+        "stocks": stocks[:WATCH_LIST_SIZE],
+        "arrivals": [t for t in raw_arrivals if isinstance(t, str)] if isinstance(raw_arrivals, list) else [],
+    }
+
+
+def verification_budget(core: list[str], ideas: dict[str, Any], on_deck_limit: int) -> int:
+    """Main Nasdaq verification budget: every Core and followed name, the On Deck slots, and 2 spares."""
+    return len(core) + len(ideas) + on_deck_limit + 2
 
 
 def attach_team_idea(seed: dict[str, Any], idea: dict[str, Any]) -> dict[str, Any]:
@@ -189,6 +247,90 @@ def verification_shortlist(
     return ordered[:budget], ordered[budget:]
 
 
+def scanner_rank_score(seed: dict[str, Any]) -> float:
+    score_inputs = seed.get("score_inputs") or {}
+    total = 0.0
+    for key in ("volume", "trend", "technical"):
+        value = score_inputs.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError(f"{seed.get('ticker', 'candidate')}: scanner rank inputs are unavailable")
+        total += float(value)
+    return total
+
+
+def reliability_features(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Retain bounded point-in-time scanner inputs, never news or private Team Idea prose."""
+    features = {key: candidate.get(key) for key in RELIABILITY_FEATURE_KEYS if key in candidate}
+    if "instrument_type" in features and features["instrument_type"] not in {"EQUITY", "ETF"}:
+        features["instrument_type"] = "UNKNOWN"
+    return features
+
+
+def new_reliability_traces(scan_universe: list[str], core_tickers: list[str], team_idea_tickers: list[str]) -> dict[str, dict[str, Any]]:
+    core = set(core_tickers)
+    team = set(team_idea_tickers)
+    traces: dict[str, dict[str, Any]] = {}
+    for ticker in scan_universe:
+        bypass = "core" if ticker in core else "team_idea" if ticker in team else None
+        traces[ticker] = {
+            "source_fetched": False,
+            "discovery_pipeline_completed": False,
+            "context_excluded": False,
+            "prefilter_qualified": None,
+            "prefilter_bypass_reason": bypass,
+            "verification_shortlisted": False,
+            "verification_omitted": False,
+            "verification_passed": None,
+            "verification_coverage": None,
+            "selected_lane": None,
+            "source_error_code": None,
+            "verification_error_code": None,
+            "discovery_source_health": {},
+            "discovery_features": {},
+            "verification_source_health": {},
+            "verification_features": {},
+            "prefilter_score": None,
+            "verification_score": None,
+        }
+    return traces
+
+
+def record_reliability_source(trace: dict[str, Any], candidate: dict[str, Any]) -> None:
+    trace["source_fetched"] = True
+    trace["discovery_source_health"] = dict(candidate.get("source_health") or {})
+    trace["discovery_features"] = reliability_features(candidate)
+
+
+def record_reliability_verification(trace: dict[str, Any], payload: dict[str, Any], candidate: dict[str, Any] | None = None) -> None:
+    bars = payload.get("bars") or []
+    latest = bars[-1] if bars and isinstance(bars[-1], dict) else {}
+    health = {
+        "status": payload.get("status") or "available",
+        "provider": payload.get("provider") or "Nasdaq public historical endpoint",
+        "fetched_at": payload.get("fetched_at"),
+        "market_session_date": latest.get("session_date") or latest.get("date"),
+    }
+    if candidate is not None:
+        health.update(dict(candidate.get("source_health") or {}))
+        trace["verification_features"] = reliability_features(candidate)
+    trace["verification_source_health"] = health
+
+
+def categorize_verification_error(error: Exception) -> str:
+    message = str(error).lower()
+    if ("at least" in message and "bars" in message) or ("insufficient" in message and "history" in message):
+        return "insufficient_verified_history"
+    if "session" in message or "market date" in message:
+        return "session_mismatch"
+    if "price disagreement" in message or "prices are unavailable" in message or "price mismatch" in message:
+        return "price_mismatch"
+    if "split" in message or "corporate action" in message:
+        return "corporate_action_review"
+    if any(marker in message for marker in ("http", "url", "timeout", "timed out", "no data", "unavailable")):
+        return "daily_history_unavailable"
+    return "verification_failed_other"
+
+
 def fmt_price(x: float | None) -> str:
     return "-" if x is None or not math.isfinite(x) else f"{x:.2f}"
 
@@ -199,6 +341,66 @@ def fmt_pct(x: float | None) -> str:
 
 def fmt_rel(x: float | None) -> str:
     return "-" if x is None or not math.isfinite(x) else f"{x:.1f}x"
+
+
+# A modeled, typical U-shaped intraday profile: the cumulative share of a full regular day's
+# volume traded by each number of minutes after the 09:30 ET open. It describes a typical day,
+# not any ticker, and only paces partial-day volume against a full-day average.
+TYPICAL_CUMULATIVE_VOLUME_SHARE = (
+    (0, 0.0), (30, 0.12), (60, 0.20), (90, 0.27), (120, 0.33), (150, 0.38), (180, 0.43),
+    (210, 0.48), (240, 0.53), (270, 0.58), (300, 0.64), (330, 0.70), (360, 0.80), (390, 1.0),
+)
+MIN_EXPECTED_VOLUME_SHARE = 0.12  # the first half hour is too noisy to extrapolate further
+
+
+def expected_volume_share(at: datetime | None) -> float | None:
+    """Typical share of a regular day's volume traded by `at`; None outside the regular session."""
+    if at is None:
+        return None
+    local = at.astimezone(ZoneInfo("America/New_York"))
+    if local.weekday() >= 5:
+        return None
+    session_minutes = 210 if local.date().isoformat() in XNYS_EARLY_CLOSES else 390
+    elapsed = local.hour * 60 + local.minute + local.second / 60 - (9 * 60 + 30)
+    if elapsed <= 0 or elapsed >= session_minutes:
+        return None
+    position = elapsed * 390 / session_minutes
+    curve = TYPICAL_CUMULATIVE_VOLUME_SHARE
+    for (left_minute, left_share), (right_minute, right_share) in zip(curve, curve[1:]):
+        if position <= right_minute:
+            share = left_share + (position - left_minute) / (right_minute - left_minute) * (right_share - left_share)
+            return max(MIN_EXPECTED_VOLUME_SHARE, share)
+    return None
+
+
+def paced_rel_volume(rel_volume: Any, at: datetime | None) -> float | None:
+    """Partial-day relative volume divided by the typical share of a day's volume traded by `at`."""
+    if isinstance(rel_volume, bool) or not isinstance(rel_volume, (int, float)) or not math.isfinite(rel_volume):
+        return None
+    share = expected_volume_share(at)
+    return rel_volume / share if share else None
+
+
+def volume_score_for(c: dict[str, Any]) -> int:
+    """Volume score input; during the session the pace keeps a partial day from reading as weak."""
+    pace = c.get("rel_volume_pace")
+    rel = pace if isinstance(pace, (int, float)) and math.isfinite(pace) else c.get("rel_volume")
+    return clamp(7 + (rel or 1) * 3.4)
+
+
+def volume_ratio_for(c: dict[str, Any]) -> float | None:
+    """Volume ratio for setup classification; prefers the pace so a partial day isn't read as quiet."""
+    pace = c.get("rel_volume_pace")
+    return pace if isinstance(pace, (int, float)) and math.isfinite(pace) else c.get("rel_volume")
+
+
+def chart_company_name(meta: dict[str, Any]) -> str | None:
+    """Yahoo's own name for the listing (longName, else shortName), or None."""
+    for key in ("longName", "shortName"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
@@ -220,6 +422,26 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     rows = [(int(ts), c, h, l, v) for ts, c, h, l, v in zip(timestamps, closes, highs, lows, volumes) if isinstance(ts, (int, float)) and c and h and l and v]
     if len(rows) < 25:
         raise ValueError("not enough daily bars")
+    # Every session Yahoo lists in its last five daily bars, complete or not, and — only when one of those bars has
+    # no close (Yahoo left Sep 22 2026's bar empty for a day) — the previous session's close from a one-day chart's
+    # meta, which Yahoo fills even when the daily bar is empty. `reconcile_verified_daily` uses it as the witness for
+    # the last completed session while a live session is open.
+    raw_tail = [(ts, c) for ts, c in zip(timestamps, closes) if isinstance(ts, (int, float))][-5:]
+    raw_sessions = [datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat() for ts, _c in raw_tail]
+    previous_close_quote = None
+    if any(c is None for _ts, c in raw_tail):
+        try:
+            one_day = urllib.request.Request(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=1d&interval=5m&includePrePost=false",
+                headers={"User-Agent": "SignalDeskPrototype/1.0"},
+            )
+            with urllib.request.urlopen(one_day, timeout=timeout) as res:
+                one_day_meta = ((json.loads(res.read().decode("utf-8")).get("chart", {}).get("result") or [{}])[0] or {}).get("meta", {})
+            candidate_prev = one_day_meta.get("previousClose")
+            if isinstance(candidate_prev, (int, float)) and math.isfinite(float(candidate_prev)) and float(candidate_prev) > 0:
+                previous_close_quote = float(candidate_prev)
+        except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+            previous_close_quote = None
     latest_bar_at = datetime.fromtimestamp(rows[-1][0], tz=timezone.utc)
     quote_timestamp = meta.get("regularMarketTime")
     quote_at = datetime.fromtimestamp(int(quote_timestamp), tz=timezone.utc) if isinstance(quote_timestamp, (int, float)) else latest_bar_at
@@ -264,6 +486,7 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     return {
         "ticker": ticker,
         "instrument_type": str(meta.get("instrumentType") or "").upper(),
+        "company_name": chart_company_name(meta),
         "daily_history": [
             {
                 "session_date": datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat(),
@@ -273,8 +496,11 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
         ],
         "price": price,
         "prev_close": prev,
+        "raw_sessions": raw_sessions,
+        "previous_close_quote": previous_close_quote,
         "day_change_pct": (price - prev) / prev * 100,
         "rel_volume": rel_vol,
+        "rel_volume_pace": paced_rel_volume(rel_vol, quote_at),
         "volume": volumes[-1],
         "avg_volume": avg_vol,
         "sma10": sma10,
@@ -305,81 +531,6 @@ def fetch_chart(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     }
 
 
-def reconcile_corporate_actions(
-    yahoo: dict[str, Any],
-    split_calendar: dict[str, Any] | None,
-    bars: list[dict[str, Any]],
-) -> dict[str, Any]:
-    raw_corporate_actions = yahoo.get("corporate_actions")
-    corporate_actions: dict[str, Any] = raw_corporate_actions if isinstance(raw_corporate_actions, dict) else {}
-    raw_splits = corporate_actions.get("splits")
-    splits: list[dict[str, Any]] = raw_splits if isinstance(raw_splits, list) else []
-    raw_dividends = corporate_actions.get("dividends")
-    dividends: list[dict[str, Any]] = raw_dividends if isinstance(raw_dividends, list) else []
-    yahoo_events = []
-    for split in splits:
-        if not isinstance(split, dict):
-            raise ValueError("Yahoo split metadata is invalid")
-        try:
-            split_date = datetime.fromisoformat(str(split.get("date") or "")).date().isoformat()
-            ratio = normalize_split_ratio(split.get("ratio"))
-        except ValueError as exc:
-            raise ValueError("Yahoo split metadata is invalid") from exc
-        yahoo_events.append({"date": split_date, "ratio": ratio})
-
-    calendar = split_calendar if isinstance(split_calendar, dict) else {}
-    events_by_ticker = calendar.get("events_by_ticker")
-    ticker = str(yahoo.get("ticker") or "").upper()
-    raw_nasdaq_events = events_by_ticker.get(ticker, []) if isinstance(events_by_ticker, dict) else []
-    nasdaq_events: list[dict[str, Any]] = raw_nasdaq_events if isinstance(raw_nasdaq_events, list) else []
-    coverage_available = (
-        calendar.get("status") == "available"
-        and isinstance(events_by_ticker, dict)
-        and bool(calendar.get("fetched_at"))
-        and bool(calendar.get("window_start"))
-        and bool(calendar.get("window_end"))
-    )
-    if coverage_available:
-        window_start = str(calendar["window_start"])
-        window_end = str(calendar["window_end"])
-        yahoo_window_events = [event for event in yahoo_events if window_start <= event["date"] <= window_end]
-        yahoo_set = {(event["date"], event["ratio"]) for event in yahoo_window_events}
-        nasdaq_set = {(str(event.get("date")), normalize_split_ratio(event.get("ratio"))) for event in nasdaq_events}
-        agreement_status = "agree" if yahoo_set == nasdaq_set else "disagree"
-    else:
-        yahoo_window_events = []
-        agreement_status = "unavailable"
-
-    all_events = [*yahoo_window_events, *nasdaq_events] if coverage_available else yahoo_events
-    split_dates = sorted({str(event.get("date")) for event in all_events if event.get("date")})
-    sessions_since_latest_split = None
-    if split_dates:
-        latest_split = split_dates[-1]
-        sessions_since_latest_split = sum(1 for bar in bars if str(bar["session_date"]) > latest_split)
-    recent_split = sessions_since_latest_split is not None and sessions_since_latest_split <= 5
-    review_reasons = []
-    if not coverage_available:
-        review_reasons.append("independent split-calendar coverage unavailable")
-    if agreement_status == "disagree":
-        review_reasons.append("Yahoo and Nasdaq split events disagree")
-    if recent_split:
-        review_reasons.append("split occurred within five completed sessions")
-    return {
-        "status": "available" if coverage_available else "unavailable",
-        "provider": "Yahoo chart events + Nasdaq public splits calendar",
-        "fetched_at": calendar.get("fetched_at") or (yahoo.get("source_health") or {}).get("fetched_at"),
-        "window_start": calendar.get("window_start"),
-        "window_end": calendar.get("window_end"),
-        "splits": splits,
-        "nasdaq_splits": nasdaq_events,
-        "dividends": dividends,
-        "agreement_status": agreement_status,
-        "sessions_since_latest_split": sessions_since_latest_split,
-        "review_required": recent_split or (coverage_available and agreement_status == "disagree"),
-        "review_reasons": review_reasons,
-    }
-
-
 def reconcile_verified_daily(
     yahoo: dict[str, Any],
     verified: dict[str, Any],
@@ -399,8 +550,36 @@ def reconcile_verified_daily(
         (row for row in yahoo_history if isinstance(row, dict) and row.get("session_date") == verified_session),
         None,
     )
+    close_witness = "bar"
     if matching_yahoo_bar is None:
-        raise ValueError("cross-source daily session disagreement")
+        # Second witness (Sep 23 2026): Yahoo can leave a just-closed session's daily bar empty for hours after
+        # the close while its closing quote is already dated that session (every ticker on Sep 22 2026, still
+        # empty at 7 am the next day). The quote is Yahoo's own word for the same session, so it stands in for
+        # the bar; the price tolerance below applies to it exactly as to a bar. A quote dated another session
+        # is no witness, and the disagreement stands.
+        quote_session = str(yahoo_health.get("market_session_date") or "")
+        previous_close_quote = yahoo.get("previous_close_quote")
+        raw_sessions = [str(s) for s in (yahoo.get("raw_sessions") or [])]
+        # While a live session is open, Yahoo's one-day meta names the previous session's close. It witnesses
+        # Nasdaq's session only when Yahoo's own timeline agrees that session was the last one before the live
+        # one: the session appears among Yahoo's listed bars (its close merely empty) and nothing complete or
+        # listed sits between it and the quote's session.
+        previous_session_witnessed = (
+            quote_session > verified_session
+            and verified_session in raw_sessions
+            and not any(verified_session < s < quote_session for s in raw_sessions)
+            and not any(isinstance(row, dict) and verified_session < str(row.get("session_date") or "") < quote_session for row in yahoo_history)
+            and isinstance(previous_close_quote, (int, float)) and math.isfinite(float(previous_close_quote)) and float(previous_close_quote) > 0
+        )
+        if (quote_session == verified_session and isinstance(yahoo_price, (int, float))
+                and math.isfinite(float(yahoo_price)) and float(yahoo_price) > 0):
+            matching_yahoo_bar = {"session_date": verified_session, "close": float(yahoo_price)}
+            close_witness = "quote"
+        elif previous_session_witnessed:
+            matching_yahoo_bar = {"session_date": verified_session, "close": float(previous_close_quote)}
+            close_witness = "previous_close"
+        else:
+            raise ValueError("cross-source daily session disagreement")
     yahoo_history_price = matching_yahoo_bar.get("close")
     if not isinstance(yahoo_history_price, (int, float)) or not isinstance(verified_price, (int, float)) or verified_price <= 0:
         raise ValueError("cross-source prices are unavailable")
@@ -440,6 +619,7 @@ def reconcile_verified_daily(
     sma50 = mean(closes[-50:])
     corporate_action_health = reconcile_corporate_actions(yahoo, split_calendar, bars)
     rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
+    rel_volume_pace = yahoo.get("rel_volume_pace") if live_session else None
     volume = yahoo.get("volume") if live_session else volumes[-1]
     display_avg_volume = yahoo.get("avg_volume") if live_session else avg_volume
     low_today = yahoo.get("low_today") if live_session else lows[-1]
@@ -452,6 +632,7 @@ def reconcile_verified_daily(
         "prev_close": previous_close,
         "day_change_pct": (price - previous_close) / previous_close * 100.0,
         "rel_volume": rel_volume,
+        "rel_volume_pace": rel_volume_pace,
         "volume": volume,
         "avg_volume": display_avg_volume,
         "sma10": mean(closes[-10:]),
@@ -477,6 +658,7 @@ def reconcile_verified_daily(
             "price": float(verified_price),
             "bar_count": len(bars),
             "cross_source_price_divergence_pct": round(divergence, 4),
+            "daily_close_witness": close_witness,
         },
         "quote_source_health": dict(yahoo.get("source_health") or {}),
         "corporate_action_health": corporate_action_health,
@@ -503,8 +685,36 @@ def reconcile_limited_history_team_idea(
         (row for row in yahoo_history if isinstance(row, dict) and row.get("session_date") == verified_session),
         None,
     )
+    close_witness = "bar"
     if matching_yahoo_bar is None:
-        raise ValueError("cross-source daily session disagreement")
+        # Second witness (Sep 23 2026): Yahoo can leave a just-closed session's daily bar empty for hours after
+        # the close while its closing quote is already dated that session (every ticker on Sep 22 2026, still
+        # empty at 7 am the next day). The quote is Yahoo's own word for the same session, so it stands in for
+        # the bar; the price tolerance below applies to it exactly as to a bar. A quote dated another session
+        # is no witness, and the disagreement stands.
+        quote_session = str(yahoo_health.get("market_session_date") or "")
+        previous_close_quote = yahoo.get("previous_close_quote")
+        raw_sessions = [str(s) for s in (yahoo.get("raw_sessions") or [])]
+        # While a live session is open, Yahoo's one-day meta names the previous session's close. It witnesses
+        # Nasdaq's session only when Yahoo's own timeline agrees that session was the last one before the live
+        # one: the session appears among Yahoo's listed bars (its close merely empty) and nothing complete or
+        # listed sits between it and the quote's session.
+        previous_session_witnessed = (
+            quote_session > verified_session
+            and verified_session in raw_sessions
+            and not any(verified_session < s < quote_session for s in raw_sessions)
+            and not any(isinstance(row, dict) and verified_session < str(row.get("session_date") or "") < quote_session for row in yahoo_history)
+            and isinstance(previous_close_quote, (int, float)) and math.isfinite(float(previous_close_quote)) and float(previous_close_quote) > 0
+        )
+        if (quote_session == verified_session and isinstance(yahoo_price, (int, float))
+                and math.isfinite(float(yahoo_price)) and float(yahoo_price) > 0):
+            matching_yahoo_bar = {"session_date": verified_session, "close": float(yahoo_price)}
+            close_witness = "quote"
+        elif previous_session_witnessed:
+            matching_yahoo_bar = {"session_date": verified_session, "close": float(previous_close_quote)}
+            close_witness = "previous_close"
+        else:
+            raise ValueError("cross-source daily session disagreement")
     yahoo_history_price = matching_yahoo_bar.get("close")
     if not isinstance(yahoo_history_price, (int, float)) or not isinstance(verified_price, (int, float)) or verified_price <= 0:
         raise ValueError("cross-source prices are unavailable")
@@ -541,6 +751,7 @@ def reconcile_limited_history_team_idea(
         tzinfo=ZoneInfo("America/New_York"),
     ).astimezone(timezone.utc)
     rel_volume = yahoo.get("rel_volume") if live_session else volumes[-1] / avg_volume if avg_volume else None
+    rel_volume_pace = yahoo.get("rel_volume_pace") if live_session else None
     volume = yahoo.get("volume") if live_session else volumes[-1]
     limited = dict(yahoo)
     limited.pop("daily_history", None)
@@ -549,6 +760,7 @@ def reconcile_limited_history_team_idea(
         "prev_close": previous_close,
         "day_change_pct": (price - previous_close) / previous_close * 100.0,
         "rel_volume": rel_volume,
+        "rel_volume_pace": rel_volume_pace,
         "volume": volume,
         "avg_volume": yahoo.get("avg_volume") if live_session else avg_volume,
         "sma10": None,
@@ -576,6 +788,7 @@ def reconcile_limited_history_team_idea(
             "required_bar_count": VERIFIED_DAILY_MIN_BARS,
             "history_limited": True,
             "cross_source_price_divergence_pct": round(divergence, 4),
+            "daily_close_witness": close_witness,
         },
         "quote_source_health": dict(yahoo_health),
         "corporate_action_health": reconcile_corporate_actions(yahoo, split_calendar, bars),
@@ -796,12 +1009,16 @@ def fetch_calendar_events(ticker: str, timeout: float = 8.0) -> dict[str, Any]:
     }
 
 
+# Keywords are matched whole-word (keyword_matches), so plural and inflected forms are listed
+# explicitly after their stem ("probe", "probes", "probed", "probing"). There is deliberately no
+# blanket suffix rule: "stake" must not match "Stakes", and a derived word with a different
+# meaning is not an inflection.
 CATALYST_RULES = [
     {
         "type": "earnings",
         "label": "Earnings/results",
         "plain": "Company results are driving attention.",
-        "keywords": ["earnings", "results", "eps", "profit", "quarterly", "quarter", "q1", "q2", "q3", "q4", "beats", "misses"],
+        "keywords": ["earnings", "results", "eps", "profit", "profits", "quarterly", "quarter", "quarters", "q1", "q2", "q3", "q4", "beats", "misses"],
         "score": 11,
         "risk": 6,
         "durability": "short-term / volatile",
@@ -810,7 +1027,7 @@ CATALYST_RULES = [
         "type": "guidance",
         "label": "Guidance / outlook",
         "plain": "Forward guidance is changing expectations.",
-        "keywords": ["guidance", "outlook", "forecast", "raises forecast", "cuts forecast", "raises guidance", "lowers guidance", "sees fy", "full-year"],
+        "keywords": ["guidance", "outlook", "forecast", "forecasts", "forecasted", "raises forecast", "raises forecasts", "cuts forecast", "cuts forecasts", "raises guidance", "lowers guidance", "sees fy", "full-year"],
         "score": 12,
         "risk": 6,
         "durability": "potentially durable, but event-driven",
@@ -819,7 +1036,7 @@ CATALYST_RULES = [
         "type": "analyst_upgrade",
         "label": "Analyst upgrade / target raise",
         "plain": "Wall Street is raising expectations; tradable only if price confirms.",
-        "keywords": ["upgrade", "upgraded", "raises price target", "price target raised", "initiates at buy", "initiated at buy", "outperform", "overweight"],
+        "keywords": ["upgrade", "upgrades", "upgraded", "raises price target", "raises price targets", "price target raised", "initiates at buy", "initiated at buy", "outperform", "overweight"],
         "score": 10,
         "risk": 3,
         "durability": "one-to-three day attention",
@@ -828,7 +1045,7 @@ CATALYST_RULES = [
         "type": "analyst_downgrade",
         "label": "Analyst downgrade / target cut",
         "plain": "Wall Street is lowering expectations; avoid long setups unless price repairs.",
-        "keywords": ["downgrade", "downgraded", "cuts price target", "price target cut", "underperform", "sell rating", "neutral from buy"],
+        "keywords": ["downgrade", "downgrades", "downgraded", "cuts price target", "cuts price targets", "cut price target", "price target cut", "price targets cut", "underperform", "sell rating", "sell ratings", "neutral from buy"],
         "score": 6,
         "risk": 6,
         "durability": "negative headline pressure",
@@ -837,7 +1054,7 @@ CATALYST_RULES = [
         "type": "ai_sector_sympathy",
         "label": "AI / sector sympathy",
         "plain": "The move may be tied to AI/sector strength rather than company-specific news.",
-        "keywords": ["ai", "artificial intelligence", "data center", "gpu", "semiconductor", "chip", "cloud", "server", "infrastructure"],
+        "keywords": ["ai", "artificial intelligence", "data center", "data centers", "gpu", "gpus", "semiconductor", "semiconductors", "chip", "chips", "cloud", "server", "servers", "infrastructure"],
         "score": 10,
         "risk": 3,
         "durability": "sector-driven",
@@ -846,7 +1063,7 @@ CATALYST_RULES = [
         "type": "crypto_sympathy",
         "label": "Crypto sympathy",
         "plain": "This is moving with Bitcoin/crypto beta; confirm crypto and QQQ first.",
-        "keywords": ["bitcoin", "crypto", "ethereum", "blockchain", "btc", "coinbase"],
+        "keywords": ["bitcoin", "crypto", "cryptocurrency", "cryptocurrencies", "ethereum", "blockchain", "btc", "coinbase"],
         "score": 9,
         "risk": 5,
         "durability": "macro/beta-sensitive",
@@ -855,7 +1072,7 @@ CATALYST_RULES = [
         "type": "contract_customer_win",
         "label": "Contract / customer win",
         "plain": "A customer win or contract is the likely attention driver.",
-        "keywords": ["contract", "deal", "customer", "partnership", "partner", "agreement", "selected by", "wins order", "order from"],
+        "keywords": ["contract", "contracts", "deal", "deals", "customer", "customers", "partnership", "partnerships", "partner", "partners", "partnered", "agreement", "agreements", "selected by", "wins order", "wins orders", "order from"],
         "score": 9,
         "risk": 4,
         "durability": "company-specific",
@@ -864,7 +1081,7 @@ CATALYST_RULES = [
         "type": "product_launch",
         "label": "Product launch / roadmap",
         "plain": "Product news is creating interest; still needs volume and price confirmation.",
-        "keywords": ["launch", "unveils", "introduces", "new product", "release", "roadmap", "platform", "chips unveiled"],
+        "keywords": ["launch", "launches", "launched", "launching", "unveils", "introduces", "new product", "new products", "release", "releases", "released", "roadmap", "platform", "platforms", "chips unveiled"],
         "score": 8,
         "risk": 4,
         "durability": "attention catalyst",
@@ -873,7 +1090,7 @@ CATALYST_RULES = [
         "type": "ma_strategic",
         "label": "M&A / strategic action",
         "plain": "Merger, acquisition, stake, or strategic action creates headline risk.",
-        "keywords": ["acquisition", "acquire", "merger", "takeover", "buyout", "stake", "strategic review", "activist", "13d", "13g"],
+        "keywords": ["acquisition", "acquisitions", "acquire", "acquires", "acquired", "acquiring", "merger", "mergers", "takeover", "takeovers", "buyout", "buyouts", "stake", "strategic review", "strategic reviews", "activist", "activists", "13d", "13g"],
         "score": 10,
         "risk": 7,
         "durability": "binary / headline-sensitive",
@@ -882,7 +1099,7 @@ CATALYST_RULES = [
         "type": "insider_ownership",
         "label": "Insider / ownership",
         "plain": "Ownership or insider-related news is context, not an intraday entry trigger.",
-        "keywords": ["insider", "bought", "sold", "share sale", "share purchase", "co-founder", "ceo buys", "cfo buys", "13f"],
+        "keywords": ["insider", "insiders", "bought", "sold", "share sale", "share sales", "share purchase", "share purchases", "co-founder", "co-founders", "ceo buys", "cfo buys", "13f"],
         "score": 7,
         "risk": 5,
         "durability": "supporting context only",
@@ -891,7 +1108,7 @@ CATALYST_RULES = [
         "type": "regulatory_legal",
         "label": "Regulatory / legal",
         "plain": "Binary legal/regulatory headline risk is present; size smaller or avoid.",
-        "keywords": ["fda", "regulatory", "lawsuit", "sues", "probe", "investigation", "antitrust", "doj", "ftc", "sec investigation", "sec probe", "approval", "rejects application"],
+        "keywords": ["fda", "regulatory", "lawsuit", "lawsuits", "sues", "sued", "probe", "probes", "probed", "probing", "investigation", "investigations", "investigate", "investigates", "investigated", "investigating", "antitrust", "doj", "ftc", "sec investigation", "sec investigations", "sec probe", "sec probes", "approval", "approvals", "rejects application", "rejected application"],
         "score": 6,
         "risk": 8,
         "durability": "binary risk",
@@ -900,7 +1117,7 @@ CATALYST_RULES = [
         "type": "labor_supply_chain",
         "label": "Labor / supply chain",
         "plain": "Labor or supply-chain news can move price but often creates chop.",
-        "keywords": ["strike", "union", "labor", "layoffs", "supply chain", "shortage", "production halt", "plant closure"],
+        "keywords": ["strike", "strikes", "union", "unions", "labor", "layoff", "layoffs", "supply chain", "supply chains", "shortage", "shortages", "production halt", "production halts", "plant closure", "plant closures"],
         "score": 7,
         "risk": 6,
         "durability": "headline-sensitive",
@@ -909,7 +1126,7 @@ CATALYST_RULES = [
         "type": "macro_sector",
         "label": "Macro / sector news",
         "plain": "The driver looks macro or sector-wide, so index/sector confirmation matters.",
-        "keywords": ["fed", "rates", "inflation", "cpi", "jobs report", "tariff", "oil prices", "yields", "sector", "stocks move"],
+        "keywords": ["fed", "rates", "inflation", "cpi", "jobs report", "tariff", "tariffs", "oil prices", "yields", "sector", "sectors", "stocks move"],
         "score": 7,
         "risk": 5,
         "durability": "market-dependent",
@@ -917,8 +1134,40 @@ CATALYST_RULES = [
 ]
 
 
+# Headline keywords for classify_event_risk, listed with their explicit plural and inflected forms
+# (see the CATALYST_RULES note above).
+REGULATORY_EVENT_KEYWORDS = (
+    "lawsuit", "lawsuits",
+    "probe", "probes", "probed", "probing",
+    "investigation", "investigations", "investigate", "investigates", "investigated", "investigating",
+    "fda", "regulatory",
+    "sec investigation", "sec investigations", "sec probe", "sec probes",
+)
+ANALYST_EVENT_KEYWORDS = (
+    "downgrade", "downgrades", "downgraded",
+    "upgrade", "upgrades", "upgraded",
+    "price target", "price targets",
+    "analyst", "analysts",
+)
+
+
+def keyword_matches(text: str, keyword: str) -> bool:
+    """Case-insensitive whole-word/phrase match.
+
+    `keyword` matches only when it sits between non-alphanumeric characters or string
+    boundaries, so short keywords ("ai", "stake") don't fire on substrings inside longer
+    words ("against", "Stakes"). Multi-word keywords and keywords containing punctuation
+    are matched as a single unit; only the boundaries at either end of the whole keyword
+    are checked.
+    """
+    if not keyword:
+        return False
+    pattern = r"(?<![A-Za-z0-9])" + re.escape(keyword) + r"(?![A-Za-z0-9])"
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
 def _keyword_hits(text: str, keywords: list[str]) -> list[str]:
-    return [kw for kw in keywords if kw in text]
+    return [kw for kw in keywords if keyword_matches(text, kw)]
 
 
 def classify_catalyst(ticker: str, news: list[dict[str, Any]]) -> dict[str, Any]:
@@ -985,12 +1234,39 @@ def classify_catalyst(ticker: str, news: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
-def classify_event_risk(ticker: str, catalyst: dict[str, Any], calendar: dict[str, Any] | None = None) -> dict[str, Any]:
+def unavailable_catalyst() -> dict[str, Any]:
+    """Return a schema-complete, fail-closed catalyst for a news-source outage."""
+    return {
+        "type": "unknown",
+        "label": "News unavailable",
+        "plain_english": "The news source could not be checked, so catalyst evidence is unavailable.",
+        "score": 5,
+        "risk": 2,
+        "durability": "unknown",
+        "confidence": "low",
+        "matched_keywords": [],
+        "secondary": [],
+        "headlines": [],
+        "source_status": "unavailable",
+        "source_fetched_at": None,
+    }
+
+
+def classify_event_risk(
+    ticker: str,
+    catalyst: dict[str, Any],
+    calendar: dict[str, Any] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     calendar = calendar or {}
     headlines = catalyst.get("headlines", []) or []
     text = " ".join(headlines).lower()
-    today = datetime.now(timezone.utc).date()
+    now = now or datetime.now(ZoneInfo("America/New_York"))
+    now_et = now.astimezone(ZoneInfo("America/New_York")) if now.tzinfo is not None else now
+    today = now_et.date()
     earnings_dates = calendar.get("earnings_dates") or []
+    earnings_events = calendar.get("earnings_events") or []
     nearest_earnings = None
     days_to_earnings = None
     for ds in earnings_dates:
@@ -1013,7 +1289,20 @@ def classify_event_risk(ticker: str, catalyst: dict[str, Any], calendar: dict[st
     read = "No earnings/calendar red flag found from the current free data pass."
 
     if days_to_earnings is not None:
-        if 0 <= days_to_earnings <= 2:
+        # A same-day pre-market report has already printed once the open passes; treat it
+        # as a post-report reaction (the recent-earnings branch below) instead of upcoming.
+        # After-hours and timing-not-supplied reports dated today stay upcoming.
+        nearest_timing = next(
+            (event.get("timing") for event in earnings_events if str(event.get("date")) == str(nearest_earnings)),
+            None,
+        )
+        already_reported_today = (
+            days_to_earnings == 0
+            and nearest_timing == "time-pre-market"
+            and now_et.time() >= datetime_time(9, 30)
+        )
+        effective_days = -1 if already_reported_today else days_to_earnings
+        if 0 <= effective_days <= 2:
             event_type = "earnings_upcoming"
             severity = "high"
             label = "Earnings within 48 hours"
@@ -1021,28 +1310,21 @@ def classify_event_risk(ticker: str, catalyst: dict[str, Any], calendar: dict[st
             score_delta = -4
             trap_delta = 8
             swing_allowed = False
-        elif 3 <= days_to_earnings <= 7:
+        elif 3 <= effective_days <= 7:
             event_type = "earnings_upcoming"
             severity = "medium"
-            label = f"Earnings in {days_to_earnings} days"
+            label = f"Earnings in {effective_days} days"
             read = "Swing window is short; require extra confirmation and avoid oversized positions."
             score_delta = -2
             trap_delta = 4
-        elif -2 <= days_to_earnings < 0:
+        elif -3 <= effective_days < 0:
             event_type = "earnings_recent"
             severity = "medium"
             label = "Fresh earnings reaction"
             read = "Treat mainly as day-trade/news-reaction tape until the post-earnings range settles."
             score_delta = -1
             trap_delta = 3
-    elif any(w in text for w in ["earnings", "results", "eps", "revenue", "guidance", "quarter"]):
-        event_type = "earnings_headline"
-        severity = "medium"
-        label = "Earnings/guidance headline"
-        read = "News suggests earnings or guidance is driving attention; avoid blind overnight swing assumptions."
-        score_delta = -1
-        trap_delta = 3
-    elif any(w in text for w in ["lawsuit", "probe", "investigation", "fda", "regulatory", "sec investigation", "sec probe"]):
+    elif any(keyword_matches(text, w) for w in REGULATORY_EVENT_KEYWORDS):
         event_type = "regulatory_legal"
         severity = "high"
         label = "Regulatory/legal headline risk"
@@ -1050,7 +1332,7 @@ def classify_event_risk(ticker: str, catalyst: dict[str, Any], calendar: dict[st
         score_delta = -3
         trap_delta = 7
         swing_allowed = False
-    elif any(w in text for w in ["downgrade", "upgrade", "price target", "analyst"]):
+    elif any(keyword_matches(text, w) for w in ANALYST_EVENT_KEYWORDS):
         event_type = "analyst"
         severity = "low"
         label = "Analyst/rating headline"
@@ -1081,7 +1363,7 @@ def clamp(v: float, lo: int = 0, hi: int = 20) -> int:
 def classify_pattern(c: dict[str, Any]) -> dict[str, Any]:
     price = c["price"]
     day = c["day_change_pct"]
-    rel = c.get("rel_volume") or 0
+    rel = volume_ratio_for(c) or 0
     near_hi20 = price >= c["hi20"] * 0.985
     extended = price > c["sma20"] * 1.08 or (day > 5 and rel > 1.8)
     reclaim = c["prev_close"] < c["sma20"] and price > c["sma20"]
@@ -1232,11 +1514,12 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
         corporate_action_health: dict[str, Any] = raw_corporate_action_health if isinstance(raw_corporate_action_health, dict) else {"status": "unavailable", "provider": "Yahoo chart events"}
         return {
             "ticker": t,
-            "company": COMPANY.get(t, t),
+            "company": COMPANY.get(t) or c.get("company_name") or t,
             "sector": SECTOR_MAP.get(t, "market"),
             "price": fmt_price(c["price"]),
             "day": fmt_pct(c["day_change_pct"]),
             "rel": fmt_rel(c.get("rel_volume")),
+            "rel_volume_pace": c.get("rel_volume_pace"),
             "setup": "Limited history — newly listed",
             "candidate_type": "limited_history",
             "lists": [],
@@ -1341,7 +1624,7 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
         word = "reclaim" if "reclaim" in pattern["setup"].lower() else "hold"
         line = "Wait for better R/R" if risk_reward.get("r_to_target1", 0) < 1.0 else f"Wait for {risk_reward['entry']} {word}"
     trend_score = clamp(10 + (4 if c["above_20d"] else -3) + (3 if c["above_50d"] else -2) + ((c.get("change_5d_pct") or 0) / 2))
-    volume_score = clamp(7 + (c.get("rel_volume") or 1) * 3.4)
+    volume_score = volume_score_for(c)
     technical_score = {
         "Breakout / high-tight setup": 17,
         "Reclaim / gap-and-hold": 14,
@@ -1354,13 +1637,18 @@ def build_seed_candidate(c: dict[str, Any], catalyst: dict[str, Any] | None = No
     timing_score = clamp((7 if rec == "buy" else 5 if rec == "wait" else 3) + int(intraday.get("timing_delta", 0)), 0, 10)
     catalyst_score = clamp(int(catalyst.get("score", 6)) + int(event_risk.get("score_delta", 0)))
     trap_risk = min(40, int(pattern["trap"]) + int(catalyst.get("risk", 0)) + int(intraday.get("trap_delta", 0)) + int(risk_reward.get("trap_delta", 0)) + int(event_risk.get("trap_delta", 0)))
+    # The event score_delta/trap_delta above are already folded into catalyst_score/trap_risk.
+    # Flag it so the generator's live-price event step (refresh_trade_levels_from_price) does
+    # not add them again.
+    event_risk["score_adjustments_applied"] = True
     return {
         "ticker": t,
-        "company": COMPANY.get(t, t),
+        "company": COMPANY.get(t) or c.get("company_name") or t,
         "sector": SECTOR_MAP.get(t, "market"),
         "price": fmt_price(price),
         "day": fmt_pct(c["day_change_pct"]),
         "rel": fmt_rel(c.get("rel_volume")),
+        "rel_volume_pace": c.get("rel_volume_pace"),
         "setup": pattern["setup"],
         "candidate_type": pattern["candidate_type"],
         "lists": pattern["lists"],
@@ -1453,6 +1741,67 @@ def build_smart_context(ticker: str) -> dict[str, Any]:
     }
 
 
+def event_risk_for(ticker: str, catalyst: dict[str, Any], calendar: dict[str, Any], earnings_calendar: dict[str, Any]) -> dict[str, Any]:
+    """Event risk for one ticker, stamped with the earnings calendar it was read from."""
+    event_risk = classify_event_risk(ticker, catalyst, calendar)
+    event_risk["source_status"] = earnings_calendar.get("status", "unavailable")
+    event_risk["source_provider"] = earnings_calendar.get("provider", "Nasdaq public earnings calendar")
+    event_risk["source_fetched_at"] = earnings_calendar.get("fetched_at")
+    event_risk["source_requested_dates"] = earnings_calendar.get("requested_dates", [])
+    event_risk["source_successful_dates"] = earnings_calendar.get("successful_dates", [])
+    event_risk["source_failed_dates"] = earnings_calendar.get("failed_dates", [])
+    return event_risk
+
+
+def unavailable_intraday() -> dict[str, Any]:
+    return {"status": "unavailable", "label": "Intraday unavailable", "read": "No 5-minute intraday data available yet.", "timing_delta": -1, "trap_delta": 2, "source_health": {"status": "unavailable", "provider": "Yahoo chart endpoint"}}
+
+
+def analyze_watch(
+    ticker: str,
+    earnings_calendar: dict[str, Any],
+    split_calendar: dict[str, Any],
+    verification_today: date,
+    errors: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """One Watch name through the discovery and verification steps, with no reliability trace.
+
+    Watch names skip the prefilter (like Core) but must pass the Nasdaq check; any failure raises and the
+    name is left out of the run. A news or intraday outage keeps the name (fail-closed defaults, as in the
+    discovery loop) and is noted in `errors` as "TICKER:news" / "TICKER:intraday".
+    """
+    notes = errors if errors is not None else {}
+    chart = fetch_chart(ticker)
+    news: list[dict[str, Any]] = []
+    try:
+        news = fetch_news(ticker)
+        catalyst = classify_catalyst(ticker, [item for item in news if item.get("relevance") != "broad"])
+        catalyst["source_status"] = "available"
+        catalyst["source_fetched_at"] = datetime.now(timezone.utc).isoformat()
+    except Exception as news_exc:  # noqa: BLE001 - same fail-closed catalyst as the discovery loop.
+        catalyst = unavailable_catalyst()
+        notes[f"{ticker}:news"] = str(news_exc)
+    event_risk = event_risk_for(ticker, catalyst, ticker_calendar(earnings_calendar, ticker), earnings_calendar)
+    try:
+        intraday = fetch_intraday(ticker)
+    except Exception as intraday_exc:  # noqa: BLE001
+        intraday = unavailable_intraday()
+        notes[f"{ticker}:intraday"] = str(intraday_exc)
+    history = fetch_daily_history(
+        ticker,
+        verification_today - timedelta(days=120),
+        verification_today,
+        asset_class=nasdaq_asset_class(chart),
+    )
+    verified = reconcile_verified_daily(chart, history, split_calendar)
+    return build_seed_candidate(verified, catalyst, intraday, event_risk, news)
+
+
+def earnings_window_bounds(today: date) -> tuple[date, date]:
+    """Earnings calendar request window: 3 days back (to catch recent reports) through 14 ahead."""
+    return today - timedelta(days=3), today + timedelta(days=14)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Scan a starter universe into Signal Desk seed candidates")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -1461,6 +1810,8 @@ def main() -> int:
     parser.add_argument("--universe", nargs="*", default=STARTER_UNIVERSE)
     parser.add_argument("--team-ideas", type=Path, default=DEFAULT_TEAM_IDEAS)
     parser.add_argument("--roster", type=Path, default=DEFAULT_DESK_ROSTER)
+    parser.add_argument("--reliability-ledger", type=Path, default=DEFAULT_RELIABILITY_LEDGER)
+    parser.add_argument("--reliability-latest", type=Path, default=DEFAULT_RELIABILITY_LATEST)
     args = parser.parse_args()
 
     roster = load_desk_roster(args.roster)
@@ -1470,17 +1821,25 @@ def main() -> int:
         parser.error(f"--limit must be at least the {len(core_tickers)} configured Core tickers")
     on_deck_limit = total_limit - len(core_tickers)
     team_ideas = load_team_ideas(args.team_ideas)
-    scan_universe = list(dict.fromkeys([*args.universe, *core_tickers, *team_ideas.keys()]))
+    starter_tickers: list[str] = []
+    for raw_ticker in args.universe:
+        ticker = str(raw_ticker).strip().upper()
+        if not TEAM_IDEA_TICKER.fullmatch(ticker):
+            parser.error(f"--universe contains invalid ticker: {raw_ticker}")
+        if ticker not in starter_tickers:
+            starter_tickers.append(ticker)
+    scan_universe = list(dict.fromkeys([*starter_tickers, *core_tickers, *team_ideas.keys()]))
+    reliability_traces = new_reliability_traces(scan_universe, core_tickers, list(team_ideas))
     results: dict[str, Any] = {}
     news_results: dict[str, Any] = {}
     intraday_results: dict[str, Any] = {}
     calendar_results: dict[str, Any] = {}
     calendar_errors: dict[str, str] = {}
     errors: dict[str, str] = {}
-    verification_omitted: list[str] = []
     today_new_york = datetime.now(ZoneInfo("America/New_York")).date()
+    earnings_window_start, earnings_window_end = earnings_window_bounds(today_new_york)
     try:
-        earnings_calendar = fetch_earnings_window(today_new_york, today_new_york + timedelta(days=14))
+        earnings_calendar = fetch_earnings_window(earnings_window_start, earnings_window_end)
     except Exception as calendar_exc:  # noqa: BLE001 - source failure must fail closed per candidate.
         earnings_calendar = {
             "status": "unavailable",
@@ -1507,9 +1866,11 @@ def main() -> int:
         if ticker.startswith("^"):
             continue
         idea = team_ideas.get(ticker)
+        reliability_trace = reliability_traces[ticker]
         try:
             c = fetch_chart(ticker)
             results[ticker] = c
+            record_reliability_source(reliability_trace, c)
             news = []
             try:
                 news = fetch_news(ticker)
@@ -1518,46 +1879,58 @@ def main() -> int:
                 catalyst["source_status"] = "available"
                 catalyst["source_fetched_at"] = datetime.now(timezone.utc).isoformat()
             except Exception as news_exc:  # noqa: BLE001
-                catalyst = {"label": "News unavailable", "score": 5, "risk": 2, "headlines": [], "source_status": "unavailable"}
+                catalyst = unavailable_catalyst()
                 errors[f"{ticker}:news"] = str(news_exc)
             calendar = ticker_calendar(earnings_calendar, ticker)
             calendar_results[ticker] = calendar
-            event_risk = classify_event_risk(ticker, catalyst, calendar)
-            event_risk["source_status"] = earnings_calendar.get("status", "unavailable")
-            event_risk["source_provider"] = earnings_calendar.get("provider", "Nasdaq public earnings calendar")
-            event_risk["source_fetched_at"] = earnings_calendar.get("fetched_at")
-            event_risk["source_requested_dates"] = earnings_calendar.get("requested_dates", [])
-            event_risk["source_successful_dates"] = earnings_calendar.get("successful_dates", [])
-            event_risk["source_failed_dates"] = earnings_calendar.get("failed_dates", [])
+            event_risk = event_risk_for(ticker, catalyst, calendar, earnings_calendar)
             try:
                 intraday = fetch_intraday(ticker)
                 intraday_results[ticker] = intraday
             except Exception as intraday_exc:  # noqa: BLE001
-                intraday = {"status": "unavailable", "label": "Intraday unavailable", "read": "No 5-minute intraday data available yet.", "timing_delta": -1, "trap_delta": 2, "source_health": {"status": "unavailable", "provider": "Yahoo chart endpoint"}}
+                intraday = unavailable_intraday()
                 errors[f"{ticker}:intraday"] = str(intraday_exc)
             # Keep broad liquid candidates that are moving, trading above avg volume, or structurally interesting.
             # Team Ideas are protected requests: analyze them even when they miss the broad discovery filter.
             if ticker in {"SPY", "QQQ", "IWM", "SOXX", "XLK", "XLF", "XLE", "XBI"} and not idea and ticker not in core_tickers:
+                reliability_trace["context_excluded"] = True
+                reliability_trace["discovery_pipeline_completed"] = True
                 continue
-            qualifies = abs(c["day_change_pct"]) >= 0.7 or (c.get("rel_volume") or 0) >= 1.1 or c["above_20d"]
+            qualifies = abs(c["day_change_pct"]) >= 0.7 or (volume_ratio_for(c) or 0) >= 1.1 or c["above_20d"]
+            reliability_trace["prefilter_qualified"] = bool(qualifies)
             if qualifies or idea or ticker in core_tickers:
                 seed = build_seed_candidate(c, catalyst, intraday, event_risk, news)
-                seeds.append(attach_team_idea(seed, idea) if idea else seed)
+                seed = attach_team_idea(seed, idea) if idea else seed
+                if qualifies:
+                    reliability_trace["prefilter_score"] = scanner_rank_score(seed)
+                seeds.append(seed)
+            reliability_trace["discovery_pipeline_completed"] = True
         except Exception as exc:  # noqa: BLE001
             errors[ticker] = str(exc)
+            reliability_trace["source_error_code"] = "discovery_pipeline_failed" if reliability_trace["source_fetched"] else "chart_fetch_failed"
+            reliability_trace["context_excluded"] = False
+            reliability_trace["prefilter_qualified"] = None
+            reliability_trace["prefilter_score"] = None
         time.sleep(0.08)
 
     # Broad discovery stays cheap. Verify a wider shortlist with the independent
     # completed-session source, rebuild its technicals, then choose final On Deck.
     preliminary_limit = max(15, on_deck_limit * 3)
-    preliminary, omitted_from_verification = verification_shortlist(
-        seeds,
+    all_prefilter_seeds = list(seeds)
+    preliminary, _omitted_from_verification = verification_shortlist(
+        all_prefilter_seeds,
         core_tickers,
         preliminary_limit,
-        budget=NASDAQ_CANDIDATE_VERIFICATION_BUDGET,
+        budget=verification_budget(core_tickers, team_ideas, on_deck_limit),
     )
-    for omitted in omitted_from_verification:
-        verification_omitted.append(omitted["ticker"])
+    shortlisted_tickers = {seed["ticker"] for seed in preliminary}
+    for seed in all_prefilter_seeds:
+        trace = reliability_traces[seed["ticker"]]
+        if seed["ticker"] in shortlisted_tickers:
+            trace["verification_shortlisted"] = True
+        else:
+            trace["verification_omitted"] = True
+    verification_omitted = sorted(seed["ticker"] for seed in all_prefilter_seeds if seed["ticker"] not in shortlisted_tickers)
     verified_seeds: list[dict[str, Any]] = []
     verification_today = datetime.now(ZoneInfo("America/New_York")).date()
     for seed in preliminary:
@@ -1574,6 +1947,7 @@ def main() -> int:
                 verification_today,
                 asset_class=nasdaq_asset_class(yahoo_candidate),
             )
+            record_reliability_verification(reliability_traces[ticker], verified_history)
             verified_candidate = reconcile_verified_daily(yahoo_candidate, verified_history, split_calendar)
             results[ticker] = verified_candidate
             rebuilt = build_seed_candidate(
@@ -1585,6 +1959,12 @@ def main() -> int:
             )
             if seed.get("team_idea"):
                 rebuilt = attach_team_idea(rebuilt, seed["team_idea"])
+            trace = reliability_traces[ticker]
+            verification_score = scanner_rank_score(rebuilt)
+            record_reliability_verification(trace, verified_history, verified_candidate)
+            trace["verification_passed"] = True
+            trace["verification_coverage"] = "full"
+            trace["verification_score"] = verification_score
             verified_seeds.append(rebuilt)
         except Exception as verification_exc:  # noqa: BLE001 - failed verification removes the candidate.
             if seed.get("team_idea") and str(verification_exc) == f"verified daily history needs at least {VERIFIED_DAILY_MIN_BARS} bars":
@@ -1597,17 +1977,58 @@ def main() -> int:
                         seed.get("event_risk"),
                         seed.get("news"),
                     )
-                    verified_seeds.append(attach_team_idea(rebuilt, seed["team_idea"]))
+                    rebuilt = attach_team_idea(rebuilt, seed["team_idea"])
+                    trace = reliability_traces[ticker]
+                    record_reliability_verification(trace, verified_history, limited_candidate)
+                    trace["verification_source_health"]["status"] = "history_limited"
+                    trace["verification_passed"] = True
+                    trace["verification_coverage"] = "limited"
+                    trace["verification_score"] = None
+                    verified_seeds.append(rebuilt)
                 except Exception as limited_exc:  # noqa: BLE001 - invalid limited data still fails closed.
                     errors[ticker] = str(limited_exc)
+                    reliability_traces[ticker]["verification_passed"] = False
+                    reliability_traces[ticker]["verification_error_code"] = categorize_verification_error(limited_exc)
             else:
                 errors[ticker] = str(verification_exc)
+                reliability_traces[ticker]["verification_passed"] = False
+                reliability_traces[ticker]["verification_error_code"] = categorize_verification_error(verification_exc)
         time.sleep(0.08)
 
     # Keep every verified configured Core name, fill only the verified On Deck lane,
     # then append verified Team Ideas.
     seeds, requested = select_candidates(verified_seeds, core_tickers, on_deck_limit)
+    for seed in seeds:
+        reliability_traces[seed["ticker"]]["selected_lane"] = seed.get("desk_lane")
     selected_tickers = {seed["ticker"] for seed in seeds}
+
+    # Watch names run after selection as their own lane. They never enter scan_universe or the reliability
+    # traces (the locked ledger's lanes are core/on_deck/team_idea only), and a followed name is never Watch.
+    watch_list = load_watch_list(DEFAULT_WATCH_LIST, datetime.now(timezone.utc))
+    watch_errors: dict[str, str] = {}
+    watch_seeds: list[dict[str, Any]] = []
+    followed = {*core_tickers, *team_ideas, *selected_tickers}
+    for stock in watch_list["stocks"]:
+        ticker = stock["ticker"].upper()
+        if ticker in followed or ticker in {s["ticker"] for s in watch_seeds}:
+            continue
+        try:
+            seed = analyze_watch(ticker, earnings_calendar, split_calendar, verification_today, watch_errors)
+        except Exception as exc:  # noqa: BLE001 - a Watch name that fails its checks is left out, never guessed
+            watch_errors[ticker] = str(exc)
+            time.sleep(0.08)
+            continue
+        seed["desk_lane"] = "watch"
+        facts = stock.get("facts")
+        seed["watch"] = {
+            "arrived_session": stock.get("arrived_session"),
+            "facts": facts if isinstance(facts, dict) else {},
+            "as_of": stock.get("as_of"),
+        }
+        watch_seeds.append(seed)
+        time.sleep(0.08)
+    watch_tickers = [s["ticker"] for s in watch_seeds]
+    seeds = [*seeds, *watch_seeds]
     feed = {
         "version": "scan-v1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1631,11 +2052,32 @@ def main() -> int:
             "analyzed": [s["ticker"] for s in requested],
             "errors": {ticker: errors[ticker] for ticker in team_ideas if ticker in errors},
         },
+        "watch": {
+            "state": watch_list["state"],
+            "session_date": watch_list["session_date"],
+            "arrivals": [t for t in watch_list["arrivals"] if t in watch_tickers],
+            "tickers": watch_tickers,
+            "errors": watch_errors,
+        },
     }
+    reliability_run = build_decision_run(
+        scan_generated_at=feed["generated_at"],
+        captured_at=datetime.now(timezone.utc).isoformat(),
+        scan_universe=scan_universe,
+        starter_tickers=starter_tickers,
+        core_tickers=core_tickers,
+        team_idea_tickers=list(team_ideas),
+        traces=reliability_traces,
+        scanner_version=feed["version"],
+        selection_model_version="selection-funnel-v1",
+        verification_model_version="nasdaq-shortlist-v1",
+    )
+    reliability_appended = record_decision_run(args.reliability_ledger, args.reliability_latest, reliability_run)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(feed, indent=2) + "\n")
-    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "verification_omitted": verification_omitted, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "news": news_results, "calendar": calendar_results, "split_calendar": split_calendar, "intraday": intraday_results, "results": results}, indent=2) + "\n")
-    print(json.dumps({"ok": True, "fetched": len(results), "selected": len(seeds), "out": str(args.out), "tickers": [s["ticker"] for s in seeds], "errors": len(errors), "verification_omitted": len(verification_omitted), "calendar_fallbacks": len(calendar_errors)}, indent=2))
+    args.snapshot.parent.mkdir(parents=True, exist_ok=True)
+    args.snapshot.write_text(json.dumps({"generated_at": feed["generated_at"], "fetched": len(results), "errors": errors, "verification_omitted": verification_omitted, "calendar_errors": calendar_errors, "requested": list(team_ideas), "selected": [s["ticker"] for s in seeds], "reliability_run_id": reliability_run["run_id"], "reliability_terminal_counts": reliability_run["terminal_counts"], "news": news_results, "calendar": calendar_results, "split_calendar": split_calendar, "intraday": intraday_results, "results": results}, indent=2) + "\n")
+    print(json.dumps({"ok": True, "fetched": len(results), "selected": len(seeds), "out": str(args.out), "tickers": [s["ticker"] for s in seeds], "watch": len(watch_seeds), "errors": len(errors), "verification_omitted": len(verification_omitted), "calendar_fallbacks": len(calendar_errors), "reliability_run_id": reliability_run["run_id"], "reliability_appended": reliability_appended, "reliability_decisions": reliability_run["requested_count"], "reliability_terminal_counts": reliability_run["terminal_counts"]}, indent=2))
     return 0
 
 

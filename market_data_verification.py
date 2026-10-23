@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
@@ -26,7 +27,7 @@ def _number(value: Any, *, field: str) -> float:
         number = float(cleaned)
     else:
         raise ValueError(f"Nasdaq {field} is not numeric")
-    if number <= 0:
+    if not math.isfinite(number) or number <= 0:
         raise ValueError(f"Nasdaq {field} must be positive")
     return number
 
@@ -118,7 +119,26 @@ def fetch_daily_history(
         "todate": end_date.isoformat(),
         "limit": 5000,
     })
-    url = f"{NASDAQ_BASE}/quote/{urllib.parse.quote(symbol)}/historical?{query}"
+    # The two vendors disagree on how a class share is written, and the pipeline sends one
+    # ticker string to both. Measured against both live APIs on 2026-09-21, after BRK-B was
+    # added to the desk and never reached the feed:
+    #
+    #     BRK-B   Yahoo 79 bars    Nasdaq rCode 400, no rows
+    #     BRK.B   Yahoo no quote   Nasdaq rCode 200, 6 rows
+    #
+    # Without a verified close a record is never trade-ready, so before this NO class share
+    # could be analysed at all. This translation is necessary but not always sufficient: it
+    # makes Nasdaq RECOGNISE the symbol (rCode 200 rather than 400 "Symbol not exists"), and
+    # BRK.B and BRK.A then return full history. BF.B, HEI.A and LEN.B are recognised but
+    # return totalRecords 0 even over a 3.5-month window -- a vendor coverage gap, not a
+    # format problem, and nothing here can close it. They now fail as "returned no rows",
+    # which is at least the honest reason. The hyphen form is
+    # this pipeline's canonical one (it is the feed key, the scan-universe entry and the
+    # team-idea store entry), so translate for THIS VENDOR'S URL and change nothing else:
+    # `parse_history_payload` uses the caller's ticker only in error messages, so a failure
+    # still reads "BRK-B" and stays greppable as the name the rest of the system uses.
+    nasdaq_symbol = symbol.replace("-", ".")
+    url = f"{NASDAQ_BASE}/quote/{urllib.parse.quote(nasdaq_symbol)}/historical?{query}"
     request = urllib.request.Request(url, headers=NASDAQ_HEADERS)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))

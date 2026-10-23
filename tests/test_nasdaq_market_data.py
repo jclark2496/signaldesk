@@ -223,8 +223,24 @@ class NasdaqHistoryContractTests(unittest.TestCase):
         self.assertEqual(reconciled["rel_volume"], 1.25)
         self.assertLess(reconciled["source_health"]["cross_source_price_divergence_pct"], 1.0)
 
-    def test_reconciliation_rejects_cross_source_session_mismatch(self):
-        yahoo = self.yahoo_chart()
+    def test_reconciliation_uses_same_session_quote_when_the_daily_bar_lags(self):
+        yahoo = self.yahoo_chart(current_price=120.05)
+        yahoo["daily_history"][0]["session_date"] = "2026-08-04"
+        yahoo["daily_history"][0]["close"] = 200.0
+
+        reconciled = universe_scan.reconcile_verified_daily(yahoo, self.verified_history())
+
+        self.assertEqual(reconciled["source_health"]["daily_close_witness"], "quote")
+        self.assertEqual(reconciled["source_health"]["market_session_date"], "2026-08-05")
+        self.assertEqual(reconciled["price"], 120.05)
+        self.assertEqual(
+            reconciled["source_health"]["cross_source_price_divergence_pct"],
+            round(abs(120.05 - 120.0) / 120.0 * 100.0, 4),
+        )
+        self.assertEqual(reconciled["volume"], 1_590_000)
+
+    def test_reconciliation_rejects_when_neither_bar_nor_quote_matches_verified_session(self):
+        yahoo = self.yahoo_chart(quote_session="2026-08-04")
         yahoo["daily_history"][0]["session_date"] = "2026-08-04"
 
         with self.assertRaisesRegex(ValueError, "session disagreement"):

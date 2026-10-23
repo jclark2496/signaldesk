@@ -38,7 +38,14 @@ on:
       - run_signal_desk_refresh_vps.sh
       - update_pattern_stats.py
       - update_signal_outcomes.py
-      - tests/live_script_import_seam.py
+      - corporate_action_integrity.py
+      - generate_signals.py
+      - market_board.py
+      - market_data_verification.py
+      - next_open_plans.py
+      - reliability_decisions.py
+      - reliability_observations.py
+      - universe_scan.py
       - tests/test_result_archive_retention.py
       - tests/test_outcome_calibration.py
       - tests/test_risk_reward_integrity.py

@@ -1,14 +1,16 @@
 """Behavior of the live fills_v2, next-open, and structural-blocker scripts.
 
-The plan engine and the early-close calendar live on VPS2 and are not in this
-repository. These tests exercise the logic that is in the four refresh scripts,
-with the missing imports installed only for this process.
+These tests import the real helper modules. PlanDouble records the calls
+update_signal_outcomes makes into next_open_plans, then tearDown reloads that
+module so the next test sees the real functions again.
 """
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -23,9 +25,6 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from tests.live_script_import_seam import install
-
-install()
 
 NEW_YORK = ZoneInfo("America/New_York")
 TARGET_MODEL_VERSION = "observed_resistance_v2"
@@ -60,7 +59,7 @@ def snapshot(**overrides) -> dict:
 
 
 class PlanDouble:
-    """Records the calls the outcome script makes into the missing plan engine."""
+    """Records the calls the outcome script makes into next_open_plans."""
 
     RULE_VERSION = "next_open_v1"
     ACTIVE_STATUSES = frozenset({"pending", "working"})
@@ -165,28 +164,37 @@ class LiveOutcomeModelTests(unittest.TestCase):
         cls.stats = load_module("live_stats", ROOT / "update_pattern_stats.py")
 
     def tearDown(self):
-        install()
-        self.stats.STRUCTURAL_BUY_NOTES = frozenset()
+        import generate_signals
+        import next_open_plans
+        import reliability_observations
 
-    def test_clean_checkout_cannot_import_the_live_scripts(self):
-        outcome = subprocess.run(
-            [sys.executable, "-c", "import update_signal_outcomes"],
+        importlib.reload(next_open_plans)
+        self.outcomes.nop = next_open_plans
+        self.stats.nop = next_open_plans
+        self.stats.STRUCTURAL_BUY_NOTES = generate_signals.STRUCTURAL_BUY_NOTES
+        self.outcomes.XNYS_EARLY_CLOSES = reliability_observations.XNYS_EARLY_CLOSES
+
+    def test_fresh_checkout_imports_the_live_scripts(self):
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        script = (
+            "import update_signal_outcomes as outcomes\n"
+            "import update_pattern_stats as stats\n"
+            "assert '2026-11-27' in outcomes.XNYS_EARLY_CLOSES\n"
+            "assert stats.STRUCTURAL_BUY_NOTES\n"
+            "assert outcomes.nop.RULE_VERSION == stats.nop.RULE_VERSION == 'next_open_atr2_sellby5_v1'\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
             cwd=ROOT,
+            env=env,
             capture_output=True,
             text=True,
             check=False,
         )
-        stats = subprocess.run(
-            [sys.executable, "-c", "import update_pattern_stats"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertNotEqual(outcome.returncode, 0)
-        self.assertIn("reliability_observations", outcome.stderr)
-        self.assertNotEqual(stats.returncode, 0)
-        self.assertIn("STRUCTURAL_BUY_NOTES", stats.stderr)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, "")
+        self.assertEqual(completed.stderr, "")
 
     def test_fills_v2_breakout_target_stop_gap_and_time_exit(self):
         now = datetime(2026, 8, 10, tzinfo=timezone.utc)
@@ -420,7 +428,13 @@ class LiveOutcomeModelTests(unittest.TestCase):
             self.assertEqual(report["deduped_observation_count"], 2)
             self.assertEqual(payload["overall"]["sample_size"], 1)
             self.assertEqual(payload["old_rules"]["frozen_at"], "2026-08-05T00:00:00+00:00")
-            self.assertEqual(payload["plans"], {"source": "test-seam"})
+            self.assertEqual(payload["plans"]["rule_version"], "next_open_atr2_sellby5_v1")
+            self.assertEqual(payload["plans"]["book_started_at"], "2026-08-05T00:00:00+00:00")
+            self.assertEqual(payload["plans"]["active"], [])
+            self.assertEqual(payload["plans"]["recent"], [])
+            self.assertEqual(payload["scoreboard"]["rule_version"], "next_open_atr2_sellby5_v1")
+            self.assertEqual(payload["scoreboard"]["verdict"], "too_few_to_judge")
+            self.assertEqual(payload["scoreboard"]["finished_count"], 0)
 
     def test_due_plan_advances_before_a_later_proposal_is_committed(self):
         engine = PlanDouble()

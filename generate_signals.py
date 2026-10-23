@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -17,11 +19,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
+import market_board
 from target_integrity import validate_observed_target
-from universe_scan import calculate_risk_reward, fetch_verified_chart
+from universe_scan import SECTOR_MAP, calculate_risk_reward, fetch_verified_chart, paced_rel_volume
+from next_open_plans import ACTIVE_STATUSES, attach_plan_proposals, validate_plan_fields
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_SEED = ROOT / "seed_candidates.json"
@@ -30,6 +34,7 @@ DEFAULT_SIDECAR = ROOT / "web" / "signals.json"
 DEFAULT_PRICE_SNAPSHOT = ROOT / "price_volume_snapshot.json"
 DEFAULT_REGIME_SNAPSHOT = ROOT / "market_regime_snapshot.json"
 
+# Every sector a ticker can be assigned has its own ETF; `market` (SPY) covers tickers without one.
 SECTOR_ETFS = {
     "semiconductors": "SOXX",
     "software": "IGV",
@@ -37,10 +42,19 @@ SECTOR_ETFS = {
     "crypto_beta": "BLOK",
     "fintech": "FINX",
     "auto_ev": "CARZ",
+    "banks": "XLF",
+    "energy": "XLE",
+    "healthcare": "XLV",
+    "industrials": "XLI",
+    "consumer_discretionary": "XLY",
+    "consumer_staples": "XLP",
     "market": "SPY",
 }
+# The market-wide regime: if any of these fail or disagree on the session, every record fails closed.
+MARKET_WIDE_VERIFIED_SYMBOLS = ("SPY", "QQQ", "IWM")
+MARKET_WIDE_REQUIRED_SYMBOLS = (*MARKET_WIDE_VERIFIED_SYMBOLS, "^VIX")
 
-MAX_INTRADAY_AGE_MINUTES = 90.0
+MAX_INTRADAY_AGE_MINUTES = 15.0
 MAX_INTERNAL_PRICE_DIVERGENCE_PCT = 1.0
 
 
@@ -54,6 +68,137 @@ def parse_source_timestamp(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(timezone.utc)
+
+
+COMPLETED_RESEARCH_STATES = {"regular_closed", "closed_after_session"}
+COMPLETED_RESEARCH_POINT_KEYS = {"t", "o", "h", "l", "c", "vwap"}
+
+
+def validated_completed_research_series(value: Any, session_date: str) -> list[dict[str, Any]] | None:
+    """Return a bounded observational candle series or fail closed."""
+    if type(value) is not list or not 6 <= len(value) <= 96:
+        return None
+    clean: list[dict[str, Any]] = []
+    previous_timestamp: int | None = None
+    for point in value:
+        if type(point) is not dict or set(point) != COMPLETED_RESEARCH_POINT_KEYS:
+            return None
+        timestamp = point.get("t")
+        if type(timestamp) is not int or (previous_timestamp is not None and timestamp <= previous_timestamp):
+            return None
+        try:
+            observed_session = datetime.fromtimestamp(timestamp, timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+        if observed_session != session_date:
+            return None
+        prices = {key: point.get(key) for key in ("o", "h", "l", "c")}
+        if not all(type(item) in {int, float} and math.isfinite(float(item)) and float(item) > 0 for item in prices.values()):
+            return None
+        low, high = float(prices["l"]), float(prices["h"])
+        if low > high or not all(low <= float(prices[key]) <= high for key in ("o", "c")):
+            return None
+        vwap = point.get("vwap")
+        if vwap is not None and not (type(vwap) in {int, float} and math.isfinite(float(vwap)) and float(vwap) > 0):
+            return None
+        clean.append(dict(point))
+        previous_timestamp = timestamp
+    return clean
+
+
+def completed_session_research_readiness(seed: dict[str, Any], sources: dict[str, dict[str, Any]]) -> tuple[bool, str | None, list[str]]:
+    """Authorize only a bounded, non-actionable completed-session candle projection."""
+    blockers: list[str] = []
+    intraday = sources["intraday"]
+    daily = sources["daily"]
+    session_state = intraday.get("session_state")
+    session_date = intraday.get("market_session_date")
+    if session_state not in COMPLETED_RESEARCH_STATES:
+        blockers.append("intraday session is not completed")
+    if type(session_date) is not str:
+        blockers.append("completed research session date is unavailable")
+        session_date = None
+    if intraday.get("status") != "available" or intraday.get("provider") != "Yahoo chart endpoint":
+        blockers.append("completed intraday research source is unavailable or unapproved")
+    latest = parse_source_timestamp(intraday.get("latest_bar_at"))
+    if parse_source_timestamp(intraday.get("fetched_at")) is None or latest is None:
+        blockers.append("completed intraday research timestamps are unavailable")
+    elif session_date and latest.astimezone(ZoneInfo("America/New_York")).date().isoformat() != session_date:
+        blockers.append("completed intraday timestamp does not match its declared session")
+
+    daily_session = daily.get("market_session_date")
+    if daily.get("status") != "available" or daily.get("provider") != "Nasdaq public historical endpoint":
+        blockers.append("daily research source is unavailable or unapproved")
+    if parse_source_timestamp(daily.get("fetched_at")) is None:
+        blockers.append("daily research timestamp is unavailable")
+    if daily.get("history_limited") is True:
+        blockers.append("daily research history is limited")
+    if session_date and type(daily_session) is str:
+        try:
+            completed_date = datetime.fromisoformat(session_date).date()
+            prior_date = datetime.fromisoformat(daily_session).date()
+        except ValueError:
+            blockers.append("research market session date is invalid")
+        else:
+            expected_days = 3 if completed_date.weekday() == 0 else 1
+            if (completed_date - prior_date).days != expected_days:
+                blockers.append("daily research session is not the conservative immediately preceding session")
+    else:
+        blockers.append("daily research session date is unavailable")
+
+    for key in ("news", "event_calendar", "market_regime", "corporate_actions"):
+        source = sources[key]
+        if source.get("status") != "available" or parse_source_timestamp(source.get("fetched_at")) is None:
+            blockers.append(f"{key.replace('_', ' ')} research lane is unavailable")
+    if sources["corporate_actions"].get("review_required") is True:
+        blockers.append("corporate-action review is required")
+
+    raw_intraday = seed.get("intraday") if type(seed.get("intraday")) is dict else {}
+    if not session_date or validated_completed_research_series(raw_intraday.get("series"), session_date) is None:
+        blockers.append("completed intraday research series is malformed or unbounded")
+    return not blockers, session_date, blockers
+
+
+# Verified daily history is the recent completed session when it ends 1-4 calendar days before the market
+# session: the prior weekday, or a weekend plus a one-day holiday. Further back, it is stale. Both the
+# open-market check and the after-close lag wording use this one window.
+RECENT_DAILY_SESSION_MIN_DAYS = 1
+RECENT_DAILY_SESSION_MAX_DAYS = 4
+
+
+def daily_session_is_recent(days_behind: int) -> bool:
+    return RECENT_DAILY_SESSION_MIN_DAYS <= days_behind <= RECENT_DAILY_SESSION_MAX_DAYS
+
+
+def verified_daily_days_behind_completed_session(
+    session_state: str, daily_session: str, intraday_session: str, final_price_session: str,
+) -> int | None:
+    """How many calendar days verified daily history ends before a completed session, when the Yahoo bars
+    and quote agree on that session. Otherwise None.
+
+    On the evening of a session, verified Nasdaq history still ends at an earlier session. That is a lag
+    or, beyond the recent window, stale history. Neither is a disagreement between sources. A final price
+    with no session date can't contradict the bars, and its own missing-session blocker still applies.
+    """
+    if session_state not in COMPLETED_RESEARCH_STATES or not daily_session or not intraday_session:
+        return None
+    if final_price_session not in ("", intraday_session):
+        return None
+    try:
+        days_behind = (datetime.fromisoformat(intraday_session).date() - datetime.fromisoformat(daily_session).date()).days
+    except ValueError:
+        return None
+    return days_behind if days_behind > 0 else None
+
+
+def sector_etf_unavailable(source_health: Any) -> str | None:
+    """Name the sector ETF when it alone made a record's market_regime lane unavailable.
+
+    The market-wide regime passed but this sector's ETF was missing or off-session.
+    """
+    lane = source_health.get("market_regime") if isinstance(source_health, dict) else None
+    etf = lane.get("unavailable_sector_etf") if isinstance(lane, dict) else None
+    return etf if etf in SECTOR_ETFS.values() else None
 
 
 def data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
@@ -79,6 +224,9 @@ def data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
         "market_regime": "market and sector",
         "corporate_actions": "corporate actions",
     }
+    unavailable_sector_etf = sector_etf_unavailable(health)
+    if unavailable_sector_etf:
+        labels["market_regime"] = f"sector ETF {unavailable_sector_etf} unavailable"
     sources: dict[str, dict[str, Any]] = {}
     for key, message in labels.items():
         value = health.get(key)
@@ -124,12 +272,30 @@ def data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
             except ValueError:
                 blockers.append("market session date is invalid")
             else:
-                if completed_session_age < 1 or completed_session_age > 4:
+                if not daily_session_is_recent(completed_session_age):
                     blockers.append("daily session is not the recent completed session for the open market")
     else:
         sessions = {daily_session, intraday_session, final_price_session} - {""}
+        daily_days_behind = verified_daily_days_behind_completed_session(
+            intraday_session_state, daily_session, intraday_session, final_price_session,
+        )
         if len(sessions) == 1:
             market_session_date = next(iter(sessions))
+        elif daily_days_behind is not None:
+            # The bars and quote agree on the completed session; only verified history is behind. Name
+            # that rather than calling it a disagreement. Its close is never compared with the session's
+            # prices, and either blocker keeps trade guidance closed.
+            market_session_date = intraday_session
+            if daily_session_is_recent(daily_days_behind):
+                blockers.append(
+                    f"verified daily history does not include the completed {intraday_session} session yet"
+                    f" (latest verified session: {daily_session})"
+                )
+            else:
+                blockers.append(
+                    f"verified daily history is stale (latest verified session: {daily_session};"
+                    f" completed session: {intraday_session})"
+                )
         elif len(sessions) > 1:
             blockers.append("daily, intraday, and final-price market sessions disagree")
     if market_session_date is None and not any("market sessions disagree" in blocker for blocker in blockers):
@@ -159,10 +325,20 @@ def data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
     if len(prices) != 3:
         blockers.append("daily, intraday, and final prices are not all available")
     else:
-        comparable_prices = [prices["intraday"], prices["final_price"]] if intraday_session_state == "regular_open" else list(prices.values())
-        price_divergence_pct = round((max(comparable_prices) - min(comparable_prices)) / min(comparable_prices) * 100.0, 3)
-        if price_divergence_pct > MAX_INTERNAL_PRICE_DIVERGENCE_PCT:
-            blockers.append(f"source prices disagree by {price_divergence_pct:.3f}%")
+        # Compare only prices from the gate's market session. A lane on another session carries that
+        # session's close, so the gap would be the market's move, not a disagreement. Every case that
+        # leaves fewer than two same-session prices already has a session blocker. While the market is
+        # open, the daily close is never the current price.
+        price_lanes = ("intraday", "final_price") if intraday_session_state == "regular_open" else ("daily", "intraday", "final_price")
+        lane_sessions = {"daily": daily_session, "intraday": intraday_session, "final_price": final_price_session}
+        comparable_prices = [
+            prices[key] for key in price_lanes
+            if market_session_date is not None and lane_sessions[key] == market_session_date
+        ]
+        if len(comparable_prices) >= 2:
+            price_divergence_pct = round((max(comparable_prices) - min(comparable_prices)) / min(comparable_prices) * 100.0, 3)
+            if price_divergence_pct > MAX_INTERNAL_PRICE_DIVERGENCE_PCT:
+                blockers.append(f"source prices disagree by {price_divergence_pct:.3f}%")
 
     if sources["corporate_actions"].get("review_required"):
         blockers.append("recent split requires corporate-action review before technical guidance")
@@ -180,10 +356,14 @@ def data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
         else warnings
     )
     verified_status = "verified_cross_source" if cross_source else "verified_internal"
+    research_ready, research_session_date, research_blockers = completed_session_research_readiness(seed, sources)
     return {
         "schema_version": 1,
         "status": verified_status if not blockers else "blocked",
         "trade_ready": not blockers,
+        "research_ready": research_ready,
+        "research_session_date": research_session_date,
+        "research_blockers": research_blockers,
         "market_session_date": market_session_date,
         "intraday_age_minutes": intraday_age_minutes,
         "intraday_session_state": intraday_session_state,
@@ -200,18 +380,8 @@ def apply_data_integrity_gate(seed: dict[str, Any]) -> dict[str, Any]:
     seed["data_integrity"] = gate
     return gate
 
-TICKER_SECTOR = {
-    "NVDA": "semiconductors",
-    "AMD": "semiconductors",
-    "AVGO": "semiconductors",
-    "ARM": "semiconductors",
-    "SMCI": "semiconductors",
-    "PLTR": "software",
-    "META": "mega_cap_tech",
-    "COIN": "crypto_beta",
-    "SOFI": "fintech",
-    "TSLA": "auto_ev",
-}
+# The scanner's map is the one sector source; tests/test_sector_context_and_buy_vetoes.py checks they agree.
+TICKER_SECTOR = dict(SECTOR_MAP)
 
 
 @dataclass(frozen=True)
@@ -225,6 +395,620 @@ class ScoreResult:
     rec_text: str
     lists: list[str]
     ranks: dict[str, int]
+
+
+ACTIVE_TRADE_LISTS = {"day", "swing"}
+BLOCKED_CANDIDATE_FIELDS = {
+    # build_candidate()'s published schema plus the two blocked-news disclosure fields.
+    "company", "price", "day", "rel", "setup", "score", "dayScore", "swingScore",
+    "trapScore", "rec", "recClass", "recLine", "recText", "catalyst",
+    "catalyst_detail", "sector", "list", "desk_lane", "rank", "why", "doNot",
+    "chart", "trend", "pattern", "metrics", "plan", "friends", "news", "intraday",
+    "risk_reward", "event_risk", "source_health", "data_integrity", "quality_gate",
+    "decision", "teamIdea", "news_count", "news_guidance", "research_snapshot", "watch",
+}
+BLOCKED_LIST_VALUES = {"core", "on_deck", "friend", "avoid", "team_idea", "watch"}
+BLOCKED_RANK_FIELDS = {"core", "on_deck", "friend", "avoid", "team_idea"}
+BLOCKED_INTRADAY_SAFE_FIELDS = {
+    "bars", "price", "series", "series_source", "session_change", "status",
+}
+BLOCKED_DECISION_ACTION_FIELDS = {
+    "entry_rule", "risk_rule", "target_rule", "avoid_rule", "why_selected",
+    "what_to_watch_next", "primary_price", "risk_price", "target_price",
+}
+METRIC_FIELDS = ("Trend", "Volume", "Catalyst", "Technical", "Risk/R", "Timing", "Market")
+BLOCKED_PROSE_FIELDS = ("recLine", "recText", "why", "doNot")
+BLOCKED_DECISION_PROSE_FIELDS = ("action", "verdict", "one_sentence_verdict")
+BLOCKED_NEWS_GUIDANCE = "Research only; raw news prose withheld."
+BLOCKED_SMART_GUIDANCE = "Research only; smart-money guidance withheld."
+BLOCKED_SMART_PROSE_FIELDS = ("verdict", "read", "trade_impact", "action_note", "signal_read")
+BLOCKED_SOURCE_HEALTH_LANES = {
+    "daily", "final_price", "quote", "intraday", "news", "event_calendar",
+    "market_regime", "corporate_actions",
+}
+BLOCKED_SOURCE_HEALTH_FIELDS = {
+    "provider", "status", "fetched_at", "latest_bar_at", "latest_quote_at",
+    "latest_history_bar_at", "market_session_date", "history_session_date",
+    "session_state", "regular_session_start_at", "regular_session_end_at",
+    "price", "bar_count", "required_bar_count", "history_limited",
+    "cross_source_price_divergence_pct", "window_start", "window_end",
+    "sessions_since_latest_split", "review_required", "agreement_status",
+}
+KNOWN_SOURCE_PROVIDERS = {
+    "Yahoo chart endpoint", "Yahoo search endpoint", "Yahoo calendar endpoint",
+    "Yahoo chart events", "Nasdaq public historical endpoint",
+    "Nasdaq public earnings calendar", "Nasdaq public splits calendar",
+    "Yahoo chart events + Nasdaq public splits calendar", "Nasdaq historical + Yahoo VIX quote",
+}
+KNOWN_SOURCE_STATUSES = {
+    "available", "unavailable", "partial", "error", "stale", "fresh", "verified",
+    "verified_internal", "verified_cross_source", "history_limited",
+}
+KNOWN_SESSION_STATES = {"pre", "pre_market", "regular", "regular_open", "post", "post_market", "closed"}
+KNOWN_AGREEMENT_STATUSES = {"agree", "disagree", "unknown", "unavailable"}
+RAW_NEWS_PROSE_FIELDS = {"title", "headline", "summary", "body", "article"}
+ACTIONABLE_PROSE_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"\b(?:buy|sell|enter|exit|add|trim|accumulate)\b\s*(?:$|[.!;,]|above\b|below\b|at\b|near\b|around\b|on\b|if\b|when\b|after\b|before\b|once\b|only\b|until\b|now\b|\$?\d)",
+    r"\b(?:buy|sell)\s+(?:setup|signal|idea|opportunity)\b",
+    r"\bgo\s+(?:long|short)\b(?:\s+(?:at|above|below|near)\s+\$?\d)?",
+    r"\b(?:long|short)\b(?![- ](?:term|interest)\b)(?:\s+[A-Z][A-Z0-9.]{0,9})?\s+(?:(?:at|above|below|near|around)\s+\$?\d|now\b|\$?\d)",
+    r"\bscale\s+in\b(?:.{0,24}\b(?:at|above|below|near)\s+\$?\d)?",
+    r"\bdefined[- ]risk\b",
+    r"\b(?:buy|sell|entry|stop(?:[- ]loss)?|target(?:\s*[12])?|confirmation|trigger)\b(?:\s+(?:level|price))?\s*(?:is\b|at\b|above\b|below\b|near\b|around\b|of\b|to\b|on\b|if\b|when\b|after\b|before\b|once\b|only\b|=|:|@|\$?\d)",
+    r"\brisk[- ]?at\s+\$?\d",
+    r"\bwait\s+for\s+(?:a\s+)?confirmation\b",
+    r"\b(?:hold|reclaim|break|breakout|lose|loses|cross|chase|avoid|skip)\b.{0,24}\b(?:above|below|past|near)\s+\$?\d",
+    r"\b\d+(?:\.\d+)?\s*(?:R(?:/R)?\b|x\s+risk\b|[- ]to[- ]1\b)",
+    r"\bR(?:/R)?\s*(?:multiple|ratio)?\s*(?:is\b|of\b|=|:)\s*\d+(?:\.\d+)?",
+    r"\b1\s*:\s*\d+(?:\.\d+)?\s+(?:risk[- ]?reward|R/R)\b",
+))
+
+
+def prose_is_actionable(value: Any) -> bool:
+    """Identify executable trade prose without rejecting neutral blocker metadata."""
+    return isinstance(value, str) and any(pattern.search(value) for pattern in ACTIONABLE_PROSE_PATTERNS)
+
+
+def publication_is_blocked(candidate: dict[str, Any]) -> bool:
+    """Block research only when neither current nor completed-session evidence is trusted."""
+    integrity = candidate.get("data_integrity")
+    if not isinstance(integrity, dict):
+        return True
+    if integrity.get("trade_ready") is True:
+        return False
+    return not (
+        integrity.get("research_ready") is True
+        and integrity.get("research_blockers") == []
+    )
+
+
+def action_is_authorized(candidate: dict[str, Any]) -> bool:
+    """Require exact integrity and quality authority for an active action."""
+    integrity = candidate.get("data_integrity")
+    quality = candidate.get("quality_gate")
+    return (
+        isinstance(integrity, dict)
+        and integrity.get("trade_ready") is True
+        and isinstance(quality, dict)
+        and quality.get("active_buy_allowed") is True
+    )
+
+
+def neutralize_quality_blocked_decision(value: Any) -> dict[str, Any]:
+    """Preserve verified research rules while replacing only action authority."""
+    decision = deepcopy(value) if type(value) is dict else {}
+    decision.update({
+        "version": "decision-v1",
+        "verdict": "Verified research — WAIT",
+        "action": "WAIT",
+        "one_sentence_verdict": "Verified research is available, but an active BUY is not cleared.",
+    })
+    return decision
+
+
+def neutralize_quality_blocked_action(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Keep verified research intact while removing an uncleared active action."""
+    if action_is_authorized(candidate):
+        return candidate
+    if "intraday" in candidate:
+        candidate["intraday"] = neutralize_quality_blocked_intraday(candidate.get("intraday"))
+    if candidate.get("recClass") in {"wait", "no"}:
+        candidate["rec"] = "WAIT"
+        if prose_is_actionable(candidate.get("recText")):
+            candidate["recText"] = "Verified research is visible; active BUY is not cleared by the quality gate."
+        decision = candidate.get("decision")
+        if type(decision) is dict and (
+            decision.get("action") not in {None, "WAIT"}
+            or any(prose_is_actionable(decision.get(key)) for key in BLOCKED_DECISION_PROSE_FIELDS)
+        ):
+            candidate["decision"] = neutralize_quality_blocked_decision(decision)
+        return candidate
+    candidate.update({
+        "rec": "WAIT",
+        "recClass": "wait",
+        "recLine": "WAIT — verified research; no fresh BUY",
+        "recText": "Verified research is visible; active BUY is not cleared by the quality gate.",
+        "decision": neutralize_quality_blocked_decision(candidate.get("decision")),
+    })
+    return candidate
+
+
+def normalized_indicator(value: Any) -> str:
+    text = str(value)
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def intraday_authority_key(key: Any) -> bool:
+    """Return whether an intraday key name implies publication authority."""
+    normalized = normalized_indicator(key)
+    tokens = normalized.split()
+    authority_term = re.compile(r"^(?:action|confirm|signal|ready|readiness|status)")
+    if any(authority_term.match(token) for token in tokens):
+        return True
+    compact = "".join(tokens)
+    return compact.endswith((
+        "action", "actionable", "confirmation", "confirmed", "signal",
+        "ready", "readiness", "status",
+    ))
+
+
+def neutralize_quality_blocked_intraday(value: Any) -> Any:
+    """Remove nested action-authority aliases while retaining observational research."""
+    if type(value) is not dict:
+        return value
+    clean = deepcopy(value)
+    unsafe_statuses = {"buy", "buy ready", "buyready", "cleared", "pass", "ready"}
+    for key in tuple(clean):
+        normalized = normalized_indicator(key)
+        if normalized == "status":
+            if normalized_indicator(clean[key]) in unsafe_statuses:
+                clean[key] = "withheld"
+        elif intraday_authority_key(key):
+            del clean[key]
+    return clean
+
+
+def blocked_intraday_forbidden_fields(intraday: dict[Any, Any], *, research_ready: bool = False) -> list[Any]:
+    """Fail closed: blocked intraday data may contain only observational fields."""
+    forbidden = []
+    for key, value in intraday.items():
+        normalized = normalized_indicator(key).replace(" ", "_")
+        if normalized == "status":
+            expected = "completed_session_research" if research_ready else "withheld"
+            if key != "status" or value != expected:
+                forbidden.append(key)
+        elif normalized not in BLOCKED_INTRADAY_SAFE_FIELDS:
+            forbidden.append(key)
+        elif intraday_authority_key(key):
+            forbidden.append(key)
+    return forbidden
+
+
+def blocked_news_findings(news: Any) -> tuple[list[str], list[str]]:
+    """Return raw-prose paths and malformed paths in a blocked news lane."""
+    if not isinstance(news, list):
+        return [], ["news"]
+    raw_prose: list[str] = []
+    malformed: list[str] = []
+    for index, item in enumerate(news):
+        if not isinstance(item, dict):
+            malformed.append(f"news[{index}]")
+            continue
+        for key, value in item.items():
+            normalized = normalized_indicator(key).replace(" ", "_")
+            if normalized not in RAW_NEWS_PROSE_FIELDS:
+                continue
+            path = f"news[{index}].{key}"
+            if not isinstance(value, str):
+                malformed.append(path)
+            elif value.strip():
+                raw_prose.append(path)
+    return raw_prose, malformed
+
+
+def finite_number(value: Any) -> bool:
+    return type(value) in {int, float} and math.isfinite(float(value))
+
+
+COMPLETED_RESEARCH_PROVIDER = "Yahoo 5-minute completed-session bars"
+COMPLETED_RESEARCH_SOURCE_LABEL = "Open source item"
+COMPLETED_RESEARCH_SOURCE_HOST = "finance.yahoo.com"
+COMPLETED_RESEARCH_SUMMARY_FIELDS = {"open", "high", "low", "close", "change_pct"}
+
+
+def completed_research_summary(series: list[dict[str, Any]]) -> dict[str, float]:
+    opened = float(series[0]["o"])
+    closed = float(series[-1]["c"])
+    return {
+        "open": opened,
+        "high": max(float(row["h"]) for row in series),
+        "low": min(float(row["l"]) for row in series),
+        "close": closed,
+        "change_pct": round((closed / opened - 1.0) * 100.0, 4),
+    }
+
+
+def generic_completed_research_sources(value: Any) -> list[dict[str, str]]:
+    if type(value) is not list:
+        return []
+    clean: list[dict[str, str]] = []
+    for item in value[:5]:
+        if type(item) is not dict:
+            continue
+        published_at, url = item.get("published_at"), item.get("url")
+        if type(published_at) is not str or parse_source_timestamp(published_at) is None:
+            continue
+        if type(url) is not str or len(url) > 2000:
+            continue
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname != COMPLETED_RESEARCH_SOURCE_HOST:
+            continue
+        clean.append({
+            "label": COMPLETED_RESEARCH_SOURCE_LABEL,
+            "published_at": published_at,
+            "url": url,
+        })
+    return clean
+
+
+def build_completed_research_snapshot(candidate: dict[str, Any]) -> dict[str, Any]:
+    integrity = candidate.get("data_integrity")
+    if type(integrity) is not dict or integrity.get("research_ready") is not True:
+        return {}
+    session_date = integrity.get("research_session_date")
+    if type(session_date) is not str:
+        return {}
+    raw_intraday = candidate.get("intraday")
+    intraday: dict[str, Any] = raw_intraday if type(raw_intraday) is dict else {}
+    series = validated_completed_research_series(intraday.get("series"), session_date)
+    if series is None:
+        return {}
+    return {
+        "version": 2,
+        "session_date": session_date,
+        "provider": COMPLETED_RESEARCH_PROVIDER,
+        "summary": completed_research_summary(series),
+        "source_items": generic_completed_research_sources(candidate.get("news")),
+    }
+
+
+def sanitize_completed_research_snapshot(value: Any) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != {"version", "session_date", "provider", "summary", "source_items"}:
+        return {}
+    if value.get("version") != 2 or value.get("provider") != COMPLETED_RESEARCH_PROVIDER:
+        return {}
+    session_date = value.get("session_date")
+    if type(session_date) is not str:
+        return {}
+    try:
+        if datetime.fromisoformat(session_date).date().isoformat() != session_date:
+            return {}
+    except ValueError:
+        return {}
+    summary = value.get("summary")
+    if type(summary) is not dict or set(summary) != COMPLETED_RESEARCH_SUMMARY_FIELDS:
+        return {}
+    if not all(finite_number(summary.get(key)) for key in COMPLETED_RESEARCH_SUMMARY_FIELDS):
+        return {}
+    opened, high, low, closed = (float(summary[key]) for key in ("open", "high", "low", "close"))
+    if min(opened, high, low, closed) <= 0 or low > min(opened, closed) or high < max(opened, closed) or low > high:
+        return {}
+    expected_change = round((closed / opened - 1.0) * 100.0, 4)
+    if abs(float(summary["change_pct"]) - expected_change) > 0.0001:
+        return {}
+    source_items = value.get("source_items")
+    if type(source_items) is not list or len(source_items) > 5:
+        return {}
+    clean_sources: list[dict[str, str]] = []
+    for item in source_items:
+        if type(item) is not dict or set(item) != {"label", "published_at", "url"}:
+            return {}
+        if item.get("label") != COMPLETED_RESEARCH_SOURCE_LABEL:
+            return {}
+        published_at, url = item.get("published_at"), item.get("url")
+        if type(published_at) is not str or parse_source_timestamp(published_at) is None:
+            return {}
+        if type(url) is not str or len(url) > 2000:
+            return {}
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname != COMPLETED_RESEARCH_SOURCE_HOST:
+            return {}
+        clean_sources.append(dict(item))
+    return {
+        "version": 2,
+        "session_date": session_date,
+        "provider": COMPLETED_RESEARCH_PROVIDER,
+        "summary": dict(summary),
+        "source_items": clean_sources,
+    }
+
+
+def sanitize_blocked_intraday(value: Any, *, retain_completed_series: bool = False, session_date: str | None = None) -> dict[str, Any]:
+    if type(value) is not dict:
+        return {"status": "withheld"}
+    clean: dict[str, Any] = {}
+    if type(value.get("bars")) is int and value["bars"] >= 0:
+        clean["bars"] = value["bars"]
+    if finite_number(value.get("price")) and float(value["price"]) > 0:
+        clean["price"] = value["price"]
+    if finite_number(value.get("session_change")):
+        clean["session_change"] = value["session_change"]
+    if type(value.get("series_source")) is str and not prose_is_actionable(value["series_source"]):
+        clean["series_source"] = value["series_source"]
+    series = validated_completed_research_series(value.get("series"), session_date) if retain_completed_series and session_date else None
+    if series is not None:
+        clean["series"] = series
+        clean["bars"] = len(series)
+        clean["status"] = "completed_session_research"
+    else:
+        clean["status"] = "withheld"
+    return clean
+
+
+def sanitize_blocked_event_risk(value: Any) -> dict[str, Any]:
+    if type(value) is not dict:
+        return {}
+    severity = value.get("severity")
+    return {"severity": severity} if type(severity) is str and severity in {"none", "low", "medium", "high", "unknown"} else {}
+
+
+def sanitize_blocked_catalyst(value: Any) -> dict[str, Any]:
+    if type(value) is not dict:
+        return {}
+    clean: dict[str, Any] = {}
+    for key in ("type", "confidence", "durability"):
+        item = value.get(key)
+        if type(item) is str and not prose_is_actionable(item):
+            clean[key] = item
+    return clean
+
+
+def sanitize_blocked_gate(value: Any, *, integrity: bool) -> dict[str, Any]:
+    """Retain only the generated gate contract, with exact JSON scalar/list types."""
+    if type(value) is not dict:
+        return {}
+    clean: dict[str, Any] = {}
+    if integrity:
+        bool_fields = {"trade_ready", "research_ready"}
+        int_fields = {"schema_version"}
+        number_fields = {"intraday_age_minutes", "price_divergence_pct"}
+        string_fields = {
+            "status", "market_session_date", "intraday_session_state", "intraday_freshness_basis", "research_session_date",
+        }
+        list_fields = {"blockers", "warnings", "providers", "research_blockers"}
+    else:
+        bool_fields = {"active_buy_allowed", "target_integrity_valid"}
+        int_fields = set()
+        number_fields = {"r_to_target1"}
+        string_fields = {
+            "verdict", "why_best", "why_not_yet", "desk_summary", "rr_quality",
+            "target_integrity_reason",
+        }
+        list_fields = {"positives", "blockers"}
+    for key in bool_fields:
+        if type(value.get(key)) is bool:
+            clean[key] = value[key]
+    for key in int_fields:
+        if type(value.get(key)) is int:
+            clean[key] = value[key]
+    for key in number_fields:
+        item = value.get(key)
+        if item is None:
+            if key in value:
+                clean[key] = None
+        elif finite_number(item):
+            clean[key] = item
+    for key in string_fields:
+        item = value.get(key)
+        if item is None:
+            if key in value:
+                clean[key] = None
+        elif type(item) is str:
+            clean[key] = item
+    for key in list_fields:
+        item = value.get(key)
+        if type(item) is list and all(type(entry) is str for entry in item):
+            clean[key] = list(item)
+    return clean
+
+
+def sanitize_blocked_team_idea(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if type(value) is not dict:
+        return None
+    clean: dict[str, Any] = {}
+    for key in ("ticker", "setup", "status", "updated_at"):
+        item = value.get(key)
+        if type(item) is str and not prose_is_actionable(item):
+            clean[key] = item
+    return clean or None
+
+
+def sanitize_blocked_watch(value: Any) -> dict[str, Any] | None:
+    """Retain only the Watch envelope's exact scalar fields; nothing else survives a block."""
+    if type(value) is not dict:
+        return None
+    clean: dict[str, Any] = {}
+    for key in ("arrived_session", "as_of"):
+        item = value.get(key)
+        if item is None:
+            if key in value:
+                clean[key] = None
+        elif type(item) is str and not prose_is_actionable(item):
+            clean[key] = item
+    facts = value.get("facts")
+    if type(facts) is dict:
+        clean_facts: dict[str, Any] = {}
+        for key in ("day_change_pct", "change_5d_pct"):
+            if finite_number(facts.get(key)):
+                clean_facts[key] = facts[key]
+        above_20d = facts.get("above_20d")
+        if type(above_20d) is bool:
+            clean_facts["above_20d"] = above_20d
+        if clean_facts:
+            clean["facts"] = clean_facts
+    return clean or None
+
+
+def nested_actionable_prose(value: Any, *, max_depth: int = 6, max_nodes: int = 512) -> list[str]:
+    """Bounded, exact-type recursive defense for prose outside primary schema checks."""
+    findings: list[str] = []
+    stack: list[tuple[str, Any, int]] = [("", value, 0)]
+    visited = 0
+    while stack and visited < max_nodes:
+        path, item, depth = stack.pop()
+        visited += 1
+        if type(item) is str:
+            if prose_is_actionable(item):
+                findings.append(path or "<root>")
+        elif depth < max_depth and type(item) is dict:
+            for key, child in item.items():
+                child_path = f"{path}.{key}" if path else str(key)
+                stack.append((child_path, child, depth + 1))
+        elif depth < max_depth and type(item) is list:
+            for index, child in enumerate(item):
+                stack.append((f"{path}[{index}]", child, depth + 1))
+    return findings
+
+
+def sanitize_blocked_source_health(value: Any) -> dict[str, dict[str, Any]]:
+    if type(value) is not dict:
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    positive_prices = {"price"}
+    counts = {"bar_count", "required_bar_count", "sessions_since_latest_split"}
+    percentages = {"cross_source_price_divergence_pct"}
+    boolean = {"history_limited", "review_required"}
+    enums = {
+        "provider": KNOWN_SOURCE_PROVIDERS, "status": KNOWN_SOURCE_STATUSES,
+        "session_state": KNOWN_SESSION_STATES, "agreement_status": KNOWN_AGREEMENT_STATUSES,
+    }
+    timestamps = {
+        "fetched_at", "latest_bar_at", "latest_quote_at", "latest_history_bar_at",
+        "regular_session_start_at", "regular_session_end_at",
+    }
+    dates = {"market_session_date", "history_session_date", "window_start", "window_end"}
+    for lane, raw in value.items():
+        if lane not in BLOCKED_SOURCE_HEALTH_LANES or type(raw) is not dict:
+            continue
+        clean: dict[str, Any] = {}
+        for key, item in raw.items():
+            if key not in BLOCKED_SOURCE_HEALTH_FIELDS:
+                continue
+            if key in enums and type(item) is str and item in enums[key]:
+                clean[key] = item
+            elif key in positive_prices and type(item) in {int, float} and math.isfinite(float(item)) and float(item) > 0:
+                clean[key] = item
+            elif key in counts and type(item) is int and item >= 0:
+                clean[key] = item
+            elif key in percentages and type(item) in {int, float} and math.isfinite(float(item)) and 0 <= float(item) <= 100:
+                clean[key] = item
+            elif key in boolean and type(item) is bool:
+                clean[key] = item
+            elif key in timestamps and parse_source_timestamp(item) is not None:
+                clean[key] = item
+            elif key in dates and type(item) is str:
+                try:
+                    parsed_date = datetime.fromisoformat(item).date()
+                except ValueError:
+                    pass
+                else:
+                    if item == parsed_date.isoformat():
+                        clean[key] = item
+        if clean:
+            result[lane] = clean
+    return result
+
+
+def sanitize_blocked_smart_data(value: Any) -> dict[str, Any]:
+    raw = value if type(value) is dict else {}
+    clean: dict[str, Any] = {field: BLOCKED_SMART_GUIDANCE for field in BLOCKED_SMART_PROSE_FIELDS}
+    for key in ("generated_at", "fetched_at"):
+        if parse_source_timestamp(raw.get(key)) is not None:
+            clean[key] = raw[key]
+    if type(raw.get("provider")) is str and raw["provider"] in KNOWN_SOURCE_PROVIDERS:
+        clean["provider"] = raw["provider"]
+    if type(raw.get("status")) is str and raw["status"] in KNOWN_SOURCE_STATUSES:
+        clean["status"] = raw["status"]
+    for key, item in raw.items():
+        if key.endswith("_count") and type(item) is int and item >= 0:
+            clean[key] = item
+    return clean
+
+
+def blocked_source_health_errors(value: Any) -> list[str]:
+    if type(value) is not dict:
+        return ["source_health structure is malformed"]
+    return [] if sanitize_blocked_source_health(value) == value else [
+        "source_health contains unknown, malformed, or nested fields"
+    ]
+
+
+def scrub_blocked_publication(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Project blocked publications onto the explicit research-only schema."""
+    if not publication_is_blocked(candidate):
+        return neutralize_quality_blocked_action(candidate)
+
+    raw_news = candidate.get("news")
+    raw_list = candidate.get("list")
+    raw_rank = candidate.get("rank")
+    raw_integrity = candidate.get("data_integrity")
+    research_ready = type(raw_integrity) is dict and raw_integrity.get("research_ready") is True
+    research_session_date = raw_integrity.get("research_session_date") if research_ready else None
+    research_snapshot = build_completed_research_snapshot(candidate)
+    candidate.update({
+        "score": 0,
+        "dayScore": 0,
+        "swingScore": 0,
+        "rec": "WAIT",
+        "recClass": "wait",
+        "recLine": "Wait for verified data",
+        "recText": "Research only: active trade guidance is withheld until integrity and quality gates pass.",
+        "why": "Research candidate only; the integrity and quality gates do not authorize a trade.",
+        "doNot": "Active trade guidance is withheld.",
+        "list": [item for item in raw_list if type(item) is str and item in BLOCKED_LIST_VALUES]
+        if type(raw_list) is list else [],
+        "chart": {},
+        "trend": [],
+        "pattern": {},
+        "metrics": {key: 0 for key in METRIC_FIELDS},
+        "plan": {},
+        "risk_reward": {},
+        "news": [],
+        "news_count": len(raw_news) if type(raw_news) is list else 0,
+        "news_guidance": BLOCKED_NEWS_GUIDANCE,
+        "research_snapshot": research_snapshot,
+        "friends": [],
+        "source_health": sanitize_blocked_source_health(candidate.get("source_health")),
+        "intraday": sanitize_blocked_intraday(
+            candidate.get("intraday"),
+            retain_completed_series=research_ready,
+            session_date=research_session_date if type(research_session_date) is str else None,
+        ),
+        "event_risk": sanitize_blocked_event_risk(candidate.get("event_risk")),
+        "catalyst_detail": sanitize_blocked_catalyst(candidate.get("catalyst_detail")),
+        "data_integrity": sanitize_blocked_gate(candidate.get("data_integrity"), integrity=True),
+        "quality_gate": sanitize_blocked_gate(candidate.get("quality_gate"), integrity=False),
+        "teamIdea": sanitize_blocked_team_idea(candidate.get("teamIdea")),
+        **({"watch": sanitize_blocked_watch(candidate.get("watch"))} if "watch" in candidate else {}),
+        "decision": {
+            "version": "decision-v1",
+            "verdict": "Research only",
+            "action": "WAIT",
+            "one_sentence_verdict": "Active trade guidance is withheld until integrity and quality gates pass.",
+        },
+    })
+    candidate["rank"] = {
+        key: value for key, value in raw_rank.items()
+        if key in BLOCKED_RANK_FIELDS and type(value) is int and value > 0
+    } if type(raw_rank) is dict else {}
+    for key in tuple(candidate):
+        if key not in BLOCKED_CANDIDATE_FIELDS:
+            del candidate[key]
+    return candidate
 
 
 def clamp_int(value: float, low: int = 0, high: int = 100) -> int:
@@ -487,7 +1271,7 @@ def refresh_trade_levels_from_price(seed: dict[str, Any], price: float) -> None:
             seed["recClass_seed"] = "wait"
             seed["recLine_seed"] = "Wait through event risk"
             seed["recText_seed"] = f"Best effort: event risk is too high for a fresh automatic buy. {read}"
-        if severity in {"high", "medium"}:
+        if severity in {"high", "medium"} and not event_risk.get("score_adjustments_applied"):
             s = seed.setdefault("score_inputs", {})
             s["catalyst"] = max(0, int(s.get("catalyst", 6)) + int(event_risk.get("score_delta", 0)))
             s["trap_risk"] = min(40, int(s.get("trap_risk", 0)) + int(event_risk.get("trap_delta", 0)))
@@ -611,7 +1395,8 @@ def enrich_seeds_with_price_volume(seed_feed: dict[str, Any], snapshot_path: Pat
                 seed["day"] = fmt_pct(pv["day_change_pct"])
             if pv.get("rel_volume") is not None and pv.get("history_current"):
                 seed["rel"] = fmt_rel(pv["rel_volume"])
-                vol_score = volume_component_from_rel(pv["rel_volume"])
+                seed["rel_volume_pace"] = paced_rel_volume(pv["rel_volume"], parse_source_timestamp(pv.get("fetched_at")))
+                vol_score = volume_component_from_rel(seed["rel_volume_pace"] if seed["rel_volume_pace"] is not None else pv["rel_volume"])
                 if vol_score is not None:
                     seed.setdefault("score_inputs", {})["volume"] = vol_score
         except Exception as exc:  # noqa: BLE001 - deliberate fallback for prototype feed.
@@ -687,11 +1472,25 @@ def fetch_market_regime(snapshot_path: Path | None = None) -> tuple[dict[str, An
         risk_level = "High"
         summary = "Avoid weak structures; most ideas should wait for repair."
 
+    def verified_session(symbol: str) -> str | None:
+        raw = results.get(symbol)
+        health = raw.get("source_health") if isinstance(raw, dict) else None
+        session = health.get("market_session_date") if isinstance(health, dict) else None
+        return session if isinstance(session, str) and session else None
+
+    market_sessions = {verified_session(symbol) for symbol in MARKET_WIDE_VERIFIED_SYMBOLS}
+    market_session_date = next(iter(market_sessions)) if len(market_sessions) == 1 else None
+    market_sources_ready = market_session_date is not None and "^VIX" in results
+
+    # A sector has context only when its ETF is on the market-wide session. A missing or
+    # off-session ETF makes just that sector unavailable, and only its records fail closed.
     sectors: dict[str, Any] = {}
+    unavailable_sectors: dict[str, str] = {}
     for sector, symbol in SECTOR_ETFS.items():
-        if sector == "market":
+        if market_session_date is None or verified_session(symbol) != market_session_date:
+            unavailable_sectors[sector] = symbol
             continue
-        snap = results.get(symbol, {})
+        snap = results[symbol]
         bucket = regime_bucket(snap)
         title, text = sector_label_from_bucket(bucket)
         sectors[sector] = {
@@ -699,24 +1498,13 @@ def fetch_market_regime(snapshot_path: Path | None = None) -> tuple[dict[str, An
             "bucket": bucket,
             "label": title,
             "summary": text,
-            "price": fmt_price(snap.get("price")) if snap else "-",
-            "day": fmt_pct(snap.get("day_change_pct")) if snap else "-",
-            "five_day": fmt_pct(snap.get("change_5d_pct")) if snap else "-",
+            "price": fmt_price(snap.get("price")),
+            "day": fmt_pct(snap.get("day_change_pct")),
+            "five_day": fmt_pct(snap.get("change_5d_pct")),
             "above_20d": bool(snap.get("above_20d")),
             "market_score": sector_score_from_bucket(bucket),
         }
 
-    required_verified_symbols = {"SPY", "QQQ", "IWM", *SECTOR_ETFS.values()}
-    verified_sessions = {
-        str(results[symbol].get("source_health", {}).get("market_session_date"))
-        for symbol in required_verified_symbols
-        if results.get(symbol, {}).get("source_health", {}).get("market_session_date")
-    }
-    market_sources_ready = (
-        required_verified_symbols.issubset(results)
-        and "^VIX" in results
-        and len(verified_sessions) == 1
-    )
     regime_checked_at = datetime.now(timezone.utc).isoformat()
     regime = {
         "label": label,
@@ -737,10 +1525,13 @@ def fetch_market_regime(snapshot_path: Path | None = None) -> tuple[dict[str, An
             "status": "available" if market_sources_ready else "unavailable",
             "provider": "Nasdaq historical + Yahoo VIX quote",
             "fetched_at": regime_checked_at,
-            "market_session_date": next(iter(verified_sessions)) if len(verified_sessions) == 1 else None,
-            "required_symbols": sorted(required_verified_symbols),
-            "missing_symbols": sorted(required_verified_symbols - set(results)),
-            "errors": sorted(errors),
+            "market_session_date": market_session_date,
+            "required_symbols": sorted(MARKET_WIDE_REQUIRED_SYMBOLS),
+            "missing_symbols": sorted(set(MARKET_WIDE_REQUIRED_SYMBOLS) - set(results)),
+            # Feed-level readers (the member assistant) block every record on these, so they stay
+            # market-wide. Sector ETF failures live in unavailable_sectors and on each affected record.
+            "errors": sorted(set(errors) & set(MARKET_WIDE_REQUIRED_SYMBOLS)),
+            "unavailable_sectors": unavailable_sectors,
         },
     }
     snapshot = {"generated_at": datetime.now(timezone.utc).isoformat(), "results": results, "errors": errors, "regime": regime}
@@ -756,13 +1547,21 @@ def apply_market_sector_context(seed_feed: dict[str, Any], regime: dict[str, Any
         ticker = seed["ticker"].upper()
         sector = seed.get("sector") or TICKER_SECTOR.get(ticker, "market")
         seed["sector"] = sector
-        seed.setdefault("source_health", {})["market_regime"] = deepcopy(regime.get("data_integrity", {}))
-        context = sectors.get(sector, {})
+        context_sector = sector if sector in SECTOR_ETFS else "market"
+        sector_etf = SECTOR_ETFS[context_sector]
+        context = sectors.get(context_sector) or {}
+        regime_health = deepcopy(regime.get("data_integrity", {}))
+        regime_health.update({"sector": context_sector, "sector_etf": sector_etf})
+        if not context and regime_health.get("status") == "available":
+            # The market-wide regime passed but this sector's ETF did not: fail only this record closed.
+            regime_health.update({"status": "unavailable", "unavailable_sector_etf": sector_etf})
+        seed.setdefault("source_health", {})["market_regime"] = regime_health
         market_score = int(context.get("market_score", seed.get("score_inputs", {}).get("market_fit", 5)))
         seed.setdefault("score_inputs", {})["market_fit"] = market_score
-        sector_label = context.get("label", "Market context mixed")
-        sector_etf = context.get("etf", "SPY")
-        prefix = f"{sector_etf} backdrop: {sector_label}."
+        if context:
+            prefix = f"{sector_etf} backdrop: {context.get('label', 'Market context mixed')}."
+        else:
+            prefix = f"{sector_etf} backdrop unavailable."
         why = seed.get("why_seed", "Needs review.")
         if prefix not in why:
             seed["why_seed"] = f"{why} {prefix}"
@@ -898,6 +1697,34 @@ def score_input_value(seed: dict[str, Any], key: str, default: int = 0) -> int:
         return default
 
 
+# The seed_rec veto's note. It stays true for a breakout that was downgraded upstream: the setup has
+# not produced a BUY recommendation yet, whatever its type.
+SEED_NOT_BUY_NOTE = "no BUY recommendation from the setup yet (only a confirmed breakout can issue one)"
+# Structural notes block the BUY and are listed, but aren't a problem to repair: they don't count
+# toward the "Close watch" limit, and update_pattern_stats' by_single_blocker ignores them.
+STRUCTURAL_BUY_NOTES: tuple[str, ...] = (SEED_NOT_BUY_NOTE,)
+
+
+@dataclass(frozen=True)
+class BuyVeto:
+    """One named BUY veto in quality_gate.
+
+    `passed` feeds active_buy_allowed; `blockers` and `positives` are the notes it adds.
+    A veto that fails must say why, so it always carries at least one blocker note.
+    `counts_toward_verdict` says whether its blocker notes count toward the verdict tier.
+    """
+
+    name: str
+    passed: bool
+    blockers: tuple[str, ...] = ()
+    positives: tuple[str, ...] = ()
+    counts_toward_verdict: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.passed and not self.blockers:
+            raise ValueError(f"BUY veto {self.name!r} failed without a blocker note")
+
+
 def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
     """Plain-English action gate for the private desk.
 
@@ -927,75 +1754,109 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
     technical = score_input_value(seed, "technical", 0)
     catalyst_score = score_input_value(seed, "catalyst", 0)
 
-    positives: list[str] = []
-    blockers: list[str] = list(integrity.get("blockers") or [])
-    if integrity.get("trade_ready"):
-        positives.append("required market inputs passed internal integrity checks")
-
-    if market_fit >= 7:
-        positives.append("market/sector backdrop supports selective longs")
-    elif market_fit <= 4:
-        blockers.append("market or sector backdrop is fighting the setup")
-
-    if volume >= 13:
-        positives.append("volume shows real interest")
-    else:
-        blockers.append("volume is not strong enough yet")
-
-    if technical >= 13:
-        positives.append("price structure is usable")
-    else:
-        blockers.append("price structure needs repair")
-
+    integrity_ready = bool(integrity.get("trade_ready"))
+    rel_volume_pace = seed.get("rel_volume_pace")
+    pace_note = (
+        f" ({rel_volume_pace:.1f}x a typical day's pace by now)"
+        if isinstance(rel_volume_pace, (int, float)) and math.isfinite(rel_volume_pace)
+        else ""
+    )
     intraday_status = intraday.get("status")
-    if intraday_status in {"confirmed", "constructive"}:
-        positives.append("intraday tape is confirming")
-    elif intraday_status in {"weak", "failed_breakout"}:
-        blockers.append("intraday tape is weak or failed the opening move")
-    else:
-        blockers.append("intraday confirmation is not strong enough")
-
     rr_quality = str(rr.get("quality") or "R/R unknown")
-    if not target_valid:
-        blockers.append(f"target integrity failed: {target_integrity_reason}")
-    elif r_to_t1 >= 1.35:
-        positives.append(f"reward/risk is acceptable ({r_to_t1:.2f}R to first target)")
-    else:
-        blockers.append(f"reward/risk is not clean enough ({r_to_t1:.2f}R to first target)")
-
     ctype = catalyst.get("type") or "unknown"
     weak_catalysts = {"none", "general_news", "unknown"}
     risky_catalysts = {"regulatory_legal", "ma_strategic", "labor_supply_chain", "analyst_downgrade"}
-    if ctype in risky_catalysts:
-        blockers.append(f"catalyst is binary/risky: {catalyst.get('label', ctype)}")
-    elif ctype in weak_catalysts or catalyst_score < 8:
-        blockers.append("catalyst is not specific enough yet")
+
+    # Blocker notes per veto. A failing veto always has one. Some passing vetoes keep a
+    # near-miss or caution note: volume/technical 12, R 1.25-1.35, medium event risk, a thin catalyst score.
+    integrity_notes = tuple(integrity.get("blockers") or ())
+    if not integrity_ready and not integrity_notes:
+        integrity_notes = ("required market inputs did not pass internal integrity checks",)
+
+    # Only a measured backdrop may produce score notes. Once integrity has been evaluated (always, in
+    # build_candidate), an unavailable or missing market_regime lane means market_fit is the scanner's
+    # placeholder, not a reading. The standalone neutral default above takes market_fit as given.
+    raw_health = seed.get("source_health")
+    regime_lane = raw_health.get("market_regime") if isinstance(raw_health, dict) else None
+    backdrop_measured = not seed.get("data_integrity") or (
+        isinstance(regime_lane, dict) and regime_lane.get("status") == "available"
+    )
+    if not backdrop_measured:
+        unavailable_etf = sector_etf_unavailable(raw_health)
+        market_notes: tuple[str, ...] = (
+            (f"sector backdrop unavailable ({unavailable_etf} did not load)",) if unavailable_etf
+            else ("market backdrop unavailable (market-wide data did not load)",)
+        )
+    elif market_fit <= 4:
+        market_notes = ("market or sector backdrop is fighting the setup",)
+    elif market_fit == 5:
+        market_notes = ("sector backdrop is not supportive enough yet (score 5, 6 needed)",)
     else:
-        positives.append(f"catalyst is identifiable: {catalyst.get('label', ctype)}")
+        market_notes = ()
+
+    if intraday_status in {"confirmed", "constructive"}:
+        intraday_notes: tuple[str, ...] = ()
+    elif intraday_status in {"weak", "failed_breakout"}:
+        intraday_notes = ("intraday tape is weak or failed the opening move",)
+    else:
+        intraday_notes = ("intraday confirmation is not strong enough",)
+
+    if not target_valid:
+        rr_notes: tuple[str, ...] = (f"target integrity failed: {target_integrity_reason}",)
+    elif r_to_t1 >= 1.35:
+        rr_notes = ()
+    else:
+        rr_notes = (f"reward/risk is not clean enough ({r_to_t1:.2f}R to first target)",)
+
+    # the owner, Sep 11 2026: a technical breakout may BUY without a news catalyst; risky news still blocks.
+    no_news_breakout = "breakout" in str(seed.get("setup") or "").lower() and ctype in weak_catalysts
+    if ctype in risky_catalysts:
+        catalyst_notes: tuple[str, ...] = (f"catalyst is binary/risky: {catalyst.get('label', ctype)}",)
+    elif (ctype in weak_catalysts or catalyst_score < 8) and not no_news_breakout:
+        catalyst_notes = ("catalyst is not specific enough yet",)
+    else:
+        catalyst_notes = ()
 
     if event.get("severity") == "high":
-        blockers.append(f"high event risk: {event.get('label', 'event risk')}")
+        event_notes: tuple[str, ...] = (f"high event risk: {event.get('label', 'event risk')}",)
     elif event.get("severity") == "medium":
-        blockers.append(f"event risk needs caution: {event.get('label', 'event risk')}")
+        event_notes = (f"event risk needs caution: {event.get('label', 'event risk')}",)
+    else:
+        event_notes = ()
 
-    if trap_risk >= 30:
-        blockers.append("trap risk is too high for a fresh action")
-    elif trap_risk <= 16:
-        positives.append("trap risk is controlled")
-
-    active_buy_allowed = (
-        rec_class == "buy"
-        and bool(integrity.get("trade_ready"))
-        and target_valid
-        and market_fit >= 6
-        and volume >= 12
-        and technical >= 12
-        and intraday_status in {"confirmed", "constructive"}
-        and r_to_t1 >= 1.25
-        and ctype not in weak_catalysts | risky_catalysts
-        and event.get("severity") != "high"
-        and trap_risk < 28
+    # Every BUY veto, named once. active_buy_allowed and the gate's notes both come from this list.
+    vetoes = (
+        BuyVeto("data_integrity", integrity_ready, integrity_notes,
+                ("required market inputs passed internal integrity checks",) if integrity_ready else ()),
+        BuyVeto("market_fit", backdrop_measured and market_fit >= 6, market_notes,
+                ("market/sector backdrop supports selective longs",) if backdrop_measured and market_fit >= 7 else ()),
+        BuyVeto("volume", volume >= 12,
+                () if volume >= 13 else (f"volume is not strong enough yet{pace_note}",),
+                (f"volume shows real interest{pace_note}",) if volume >= 13 else ()),
+        BuyVeto("technical", technical >= 12,
+                () if technical >= 13 else ("price structure needs repair",),
+                ("price structure is usable",) if technical >= 13 else ()),
+        BuyVeto("intraday", intraday_status in {"confirmed", "constructive"}, intraday_notes,
+                () if intraday_notes else ("intraday tape is confirming",)),
+        BuyVeto("reward_risk", target_valid and r_to_t1 >= 1.25, rr_notes,
+                () if rr_notes else (f"reward/risk is acceptable ({r_to_t1:.2f}R to first target)",)),
+        BuyVeto("catalyst", ctype not in risky_catalysts and (no_news_breakout or ctype not in weak_catalysts), catalyst_notes,
+                () if catalyst_notes else (("breakout qualifies without a news catalyst",) if no_news_breakout
+                                           else (f"catalyst is identifiable: {catalyst.get('label', ctype)}",))),
+        BuyVeto("event_risk", event.get("severity") != "high", event_notes),
+        BuyVeto("trap_risk", trap_risk < 28,
+                ("trap risk is too high for a fresh action",) if trap_risk >= 28 else (),
+                ("trap risk is controlled",) if trap_risk <= 16 else ()),
+        # Structural: it blocks the BUY and is listed, but it isn't a new problem to repair, so it
+        # doesn't count toward the "Close watch" limit and can't shift verdict wording on its own.
+        BuyVeto("seed_rec", rec_class == "buy",
+                () if rec_class == "buy" else (SEED_NOT_BUY_NOTE,),
+                counts_toward_verdict=False),
     )
+    positives: list[str] = [note for veto in vetoes for note in veto.positives]
+    blockers: list[str] = [note for veto in vetoes for note in veto.blockers]
+    verdict_blocker_count = sum(len(veto.blockers) for veto in vetoes if veto.counts_toward_verdict)
+    active_buy_allowed = all(veto.passed for veto in vetoes)
 
     if rec_class == "buy" and not active_buy_allowed:
         # Convert borderline buys into useful wait states without discarding them.
@@ -1021,7 +1882,7 @@ def quality_gate(seed: dict[str, Any]) -> dict[str, Any]:
         verdict = "Trap warning"
     elif rec_class == "buy" and active_buy_allowed:
         verdict = "Actionable if trigger holds"
-    elif positives and len(blockers) <= 2:
+    elif positives and verdict_blocker_count <= 2:
         verdict = "Close watch, not automatic"
     else:
         verdict = "Wait for repair"
@@ -1199,9 +2060,9 @@ def apply_catalyst_context(seed: dict[str, Any]) -> None:
 
 
 def finalize_list_memberships(lists: list[str], desk_lane: str | None) -> list[str]:
-    if desk_lane == "on_deck":
+    if desk_lane in {"on_deck", "watch"}:
         lists = [kind for kind in lists if kind not in {"day", "swing"}]
-    if desk_lane in {"core", "on_deck"} and desk_lane not in lists:
+    if desk_lane in {"core", "on_deck", "watch"} and desk_lane not in lists:
         lists.append(desk_lane)
     return lists
 
@@ -1241,6 +2102,7 @@ def build_candidate(seed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         "pattern": deepcopy(seed.get("pattern", {})),
         "metrics": build_metrics(seed),
         "plan": deepcopy(seed.get("plan", {})),
+        **({"watch": deepcopy(seed["watch"])} if desk_lane == "watch" and isinstance(seed.get("watch"), dict) else {}),
         "friends": deepcopy(seed.get("friends", [])),
         "news": deepcopy(seed.get("news", [])),
         "intraday": deepcopy(seed.get("intraday", {})),
@@ -1252,6 +2114,9 @@ def build_candidate(seed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         "decision": deepcopy(decision),
         "teamIdea": ({**deepcopy(seed.get("team_idea")), "status": "analyzed"} if seed.get("team_idea") else None),
     }
+    # This is deliberately the final candidate operation: no later decision or
+    # scoring stage may repopulate authority fields after either gate blocks.
+    scrub_blocked_publication(candidate)
     return seed["ticker"].upper(), candidate
 
 
@@ -1393,32 +2258,233 @@ def build_desk_note(data: dict[str, dict[str, Any]], regime: dict[str, Any] | No
 def validate_candidate(ticker: str, c: dict[str, Any]) -> list[str]:
     required = ["company", "score", "recLine", "recClass", "recText", "list", "why", "doNot", "chart", "metrics", "plan"]
     errors = [f"{ticker}: missing {key}" for key in required if key not in c or c[key] in (None, "")]
-    if not c.get("list"):
+    raw_lists = c.get("list")
+    lists_have_valid_schema = type(raw_lists) is list and all(type(item) is str for item in raw_lists)
+    candidate_lists = cast(list[str], raw_lists) if lists_have_valid_schema else []
+    if not lists_have_valid_schema:
+        errors.append(f"{ticker}: list schema must be an exact list containing only exact strings")
+    blocked = publication_is_blocked(c)
+    if not candidate_lists and not blocked:
         errors.append(f"{ticker}: must belong to at least one list")
     desk_lane = c.get("desk_lane")
-    if desk_lane not in {None, "core", "on_deck", "team_idea"}:
+    if desk_lane not in {None, "core", "on_deck", "team_idea", "watch"}:
         errors.append(f"{ticker}: invalid desk_lane")
-    if desk_lane in {"core", "on_deck"} and desk_lane not in c.get("list", []):
+    if desk_lane in {"core", "on_deck", "watch"} and desk_lane not in candidate_lists:
         errors.append(f"{ticker}: {desk_lane} membership missing from lists")
-    trade_lists = {"day", "swing"}.intersection(c.get("list", []))
+    trade_lists = ACTIVE_TRADE_LISTS.intersection(candidate_lists)
     if desk_lane == "on_deck" and trade_lists:
         errors.append(f"{ticker}: On Deck names cannot belong to trade lists")
+    if desk_lane == "watch" and trade_lists:
+        errors.append(f"{ticker}: Watch names cannot belong to trade lists")
+    if desk_lane == "watch" and not isinstance(c.get("watch"), dict):
+        errors.append(f"{ticker}: Watch names need their watch facts")
     if not isinstance(c.get("score"), int) or not 0 <= c["score"] <= 100:
         errors.append(f"{ticker}: score must be 0-100 int")
-    if "Invalidation" not in c.get("plan", {}):
+    if not blocked and "Invalidation" not in c.get("plan", {}):
         errors.append(f"{ticker}: plan needs Invalidation risk line")
-    if "Buy trigger" not in c.get("plan", {}):
+    if not blocked and "Buy trigger" not in c.get("plan", {}):
         errors.append(f"{ticker}: plan needs Buy trigger")
-    if not c.get("event_risk"):
+    if not c.get("event_risk") and not blocked:
         errors.append(f"{ticker}: missing event_risk")
     catalyst_detail = c.get("catalyst_detail") or {}
     if not catalyst_detail:
-        errors.append(f"{ticker}: missing catalyst_detail")
-    else:
+        if not blocked:
+            errors.append(f"{ticker}: missing catalyst_detail")
+    elif not blocked:
         for key in ["type", "label", "plain_english", "confidence"]:
             if not catalyst_detail.get(key):
                 errors.append(f"{ticker}: catalyst_detail missing {key}")
+    if blocked:
+        forbidden: list[str] = []
+        raw_integrity_gate = c.get("data_integrity")
+        integrity_gate: dict[str, Any] = raw_integrity_gate if type(raw_integrity_gate) is dict else {}
+        research_ready = integrity_gate.get("research_ready") is True
+        research_session_date = integrity_gate.get("research_session_date") if research_ready else None
+        unknown_top = sorted(str(key) for key in c if key not in BLOCKED_CANDIDATE_FIELDS)
+        if unknown_top:
+            errors.append(f"{ticker}: blocked candidate has unknown top-level fields: {', '.join(unknown_top)}")
+
+        nested_schemas = (
+            ("intraday", sanitize_blocked_intraday(
+                c.get("intraday"),
+                retain_completed_series=research_ready,
+                session_date=research_session_date if type(research_session_date) is str else None,
+            )),
+            ("event_risk", sanitize_blocked_event_risk(c.get("event_risk"))),
+            ("catalyst_detail", sanitize_blocked_catalyst(c.get("catalyst_detail"))),
+            ("data_integrity", sanitize_blocked_gate(c.get("data_integrity"), integrity=True)),
+            ("quality_gate", sanitize_blocked_gate(c.get("quality_gate"), integrity=False)),
+            ("teamIdea", sanitize_blocked_team_idea(c.get("teamIdea"))),
+            ("research_snapshot", sanitize_completed_research_snapshot(c.get("research_snapshot"))),
+            ("watch", sanitize_blocked_watch(c.get("watch"))),
+        )
+        for lane, sanitized in nested_schemas:
+            if lane in c and c.get(lane) != sanitized:
+                errors.append(f"{ticker}: blocked {lane} contains unknown, malformed, or nested fields")
+        snapshot = c.get("research_snapshot")
+        if research_ready:
+            if integrity_gate.get("trade_ready") is not False or integrity_gate.get("research_blockers") != []:
+                errors.append(f"{ticker}: completed research requires an exact non-trade-ready gate with no research blockers")
+            if not isinstance(snapshot, dict) or not snapshot:
+                errors.append(f"{ticker}: completed research snapshot is missing")
+            elif snapshot.get("session_date") != research_session_date:
+                errors.append(f"{ticker}: completed research snapshot session does not match the integrity gate")
+            else:
+                raw_intraday_projection = c.get("intraday")
+                intraday_projection: dict[str, Any] = raw_intraday_projection if type(raw_intraday_projection) is dict else {}
+                series = validated_completed_research_series(intraday_projection.get("series"), research_session_date) if type(research_session_date) is str else None
+                if series is None or snapshot.get("summary") != completed_research_summary(series):
+                    errors.append(f"{ticker}: completed research summary does not match the retained candles")
+        elif snapshot not in ({}, None):
+            errors.append(f"{ticker}: non-research-ready record exposes a completed research snapshot")
+
+        blocked_list = candidate_lists
+        if lists_have_valid_schema and any(item not in BLOCKED_LIST_VALUES for item in blocked_list):
+            errors.append(f"{ticker}: blocked list contains unknown or malformed fields")
+            blocked_list = []
+        blocked_rank = c.get("rank", {})
+        if type(blocked_rank) is not dict or any(
+            key not in BLOCKED_RANK_FIELDS or type(value) is not int or value <= 0
+            for key, value in blocked_rank.items()
+        ):
+            errors.append(f"{ticker}: blocked rank contains unknown or malformed fields")
+            blocked_rank = {}
+        metrics = c.get("metrics", {})
+        if type(metrics) is not dict or any(
+            key not in METRIC_FIELDS or value != 0 for key, value in metrics.items()
+        ):
+            errors.append(f"{ticker}: blocked metrics contains unknown or malformed fields")
+            metrics = {}
+        for lane, empty_type in (("chart", dict), ("trend", list), ("pattern", dict), ("plan", dict), ("risk_reward", dict), ("news", list)):
+            if lane in c and (type(c[lane]) is not empty_type or c[lane]):
+                errors.append(f"{ticker}: blocked {lane} must use its empty sanitized structure")
+        decision = c.get("decision", {})
+        decision_fields = {"version", "verdict", "action", "one_sentence_verdict"}
+        if type(decision) is not dict or any(
+            key not in decision_fields or type(value) is not str for key, value in decision.items()
+        ):
+            errors.append(f"{ticker}: blocked decision contains unknown, malformed, or nested fields")
+            decision = {}
+
+        recursive_scope = {
+            key: c[key] for key in unknown_top if key in c
+        }
+        recursive_scope.update({
+            lane: c[lane] for lane in ("intraday", "event_risk", "catalyst_detail", "teamIdea", "watch")
+            if lane in c
+        })
+        forbidden.extend(nested_actionable_prose(recursive_scope))
+        friends = c.get("friends", [])
+        if type(friends) is not list or friends:
+            errors.append(f"{ticker}: blocked friends must be an empty list")
+        if "source_health" in c:
+            errors.extend(
+                f"{ticker}: blocked {finding}"
+                for finding in blocked_source_health_errors(c.get("source_health"))
+            )
+        forbidden.extend(key for key in ("score", "dayScore", "swingScore") if c.get(key) not in (0, None))
+        if ACTIVE_TRADE_LISTS.intersection(blocked_list):
+            forbidden.append("list")
+        if ACTIVE_TRADE_LISTS.intersection(blocked_rank):
+            forbidden.append("rank")
+        if c.get("rec") != "WAIT" or c.get("recClass") != "wait":
+            forbidden.append("recommendation")
+        forbidden.extend(key for key in ("chart", "pattern", "plan", "risk_reward") if c.get(key))
+        if any(metrics.get(key) not in (0, None) for key in METRIC_FIELDS):
+            forbidden.append("metrics")
+        intraday = c.get("intraday")
+        if "intraday" in c and not isinstance(intraday, dict):
+            errors.append(f"{ticker}: blocked candidate has malformed intraday structure")
+            intraday = {}
+        elif intraday is None:
+            intraday = {}
+        forbidden.extend(
+            f"intraday.{key}" for key in blocked_intraday_forbidden_fields(intraday, research_ready=research_ready)
+        )
+        if "news" in c:
+            raw_news, malformed_news = blocked_news_findings(c.get("news"))
+            forbidden.extend(raw_news)
+            if malformed_news:
+                errors.append(
+                    f"{ticker}: blocked candidate has malformed news structure: "
+                    + ", ".join(sorted(set(malformed_news)))
+                )
+        forbidden.extend(f"decision.{key}" for key in BLOCKED_DECISION_ACTION_FIELDS if key in decision)
+        forbidden.extend(key for key in BLOCKED_PROSE_FIELDS if prose_is_actionable(c.get(key)))
+        forbidden.extend(
+            f"decision.{key}" for key in BLOCKED_DECISION_PROSE_FIELDS
+            if prose_is_actionable(decision.get(key))
+        )
+        for lane, fields in (("event_risk", {"label", "read"}), ("catalyst_detail", {"label", "plain_english"})):
+            value = c.get(lane)
+            if type(value) is dict:
+                forbidden.extend(f"{lane}.{key}" for key in fields if key in value)
+        if forbidden:
+            errors.append(f"{ticker}: blocked candidate exposes actionable fields: {', '.join(sorted(set(forbidden)))}")
+    elif not action_is_authorized(c):
+        intraday = c.get("intraday")
+        if type(intraday) is dict and neutralize_quality_blocked_intraday(intraday) != intraday:
+            errors.append(f"{ticker}: quality-blocked intraday contains action-authority aliases")
+        if c.get("rec") != "WAIT" or c.get("recClass") not in {"wait", "no"}:
+            errors.append(f"{ticker}: quality-blocked candidate exposes an active recommendation")
+        decision = c.get("decision")
+        if type(decision) is dict and decision.get("action") not in {None, "WAIT"}:
+            errors.append(f"{ticker}: quality-blocked decision exposes an active action")
+    errors.extend(validate_plan_fields(ticker, c))
     return errors
+
+
+SECTOR_MAP_PATH = ROOT / "sector_map.json"
+
+
+def fetch_board_fund(symbol: str) -> dict[str, Any]:
+    return fetch_yahoo_price_volume(symbol) if symbol == "^VIX" else fetch_verified_chart(symbol)
+
+
+def load_sector_map() -> dict[str, Any]:
+    """The committed ticker → sector/theme map, or {} with a one-line reason on stderr. {} makes the board
+    publish `sectors_by_ticker: null` and `sector_map: "unavailable"` (final review I3), never a guess."""
+    try:
+        loaded = json.loads(SECTOR_MAP_PATH.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"market_board: sector map unavailable ({type(exc).__name__})", file=sys.stderr)
+        return {}
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("sectors"), dict) or not loaded["sectors"]:
+        print("market_board: sector map unavailable (no sectors)", file=sys.stderr)
+        return {}
+    return loaded
+
+
+# The plan book the refresh keeps (update_pattern_stats.PLAN_LATEST): this run reads the book as the last run
+# left it, so a running plan whose stock is no longer in the feed still gets its sector (final review I4).
+PLAN_BOOK_PATH = ROOT / "results" / "plan_book_next_open_v1_latest.json"
+
+
+def active_plan_tickers() -> set[str]:
+    """The tickers of the book's pending and open plans, or an empty set with a one-line reason on stderr."""
+    try:
+        book = json.loads(PLAN_BOOK_PATH.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"market_board: plan book unreadable ({type(exc).__name__}); plan tickers left out", file=sys.stderr)
+        return set()
+    plans = book.get("plans") if isinstance(book, dict) else None
+    if not isinstance(plans, dict):
+        print("market_board: plan book has no plans object; plan tickers left out", file=sys.stderr)
+        return set()
+    return {plan["ticker"] for plan in plans.values()
+            if isinstance(plan, dict) and plan.get("status") in ACTIVE_STATUSES
+            and isinstance(plan.get("ticker"), str) and plan["ticker"]}
+
+
+def board_tickers(data: dict[str, Any], seed_feed: dict[str, Any], plan_tickers: set[str]) -> list[str]:
+    """Spec §3.2: every Core (analyzed or not), running-plan, followed and Watch ticker. Followed and Watch
+    stocks are records in `data`; Core stocks the scan missed and plans whose stock left the feed are not."""
+    roster = seed_feed.get("desk_roster") if isinstance(seed_feed, dict) else None
+    core = roster.get("core") if isinstance(roster, dict) else None
+    out = {t for t in data if isinstance(t, str) and t}
+    out.update(t for t in (core if isinstance(core, list) else []) if isinstance(t, str) and t)
+    out.update(plan_tickers)
+    return sorted(out)
 
 
 def validate_feed(feed: dict[str, Any]) -> None:
@@ -1431,6 +2497,10 @@ def validate_feed(feed: dict[str, Any]) -> None:
         errors.extend(validate_candidate(ticker, candidate))
         if ticker not in feed.get("smartData", {}):
             errors.append(f"{ticker}: missing smartData")
+        elif publication_is_blocked(candidate):
+            smart = feed.get("smartData", {}).get(ticker)
+            if type(smart) is not dict or sanitize_blocked_smart_data(smart) != smart:
+                errors.append(f"{ticker}: blocked smartData is malformed or exposes guidance")
     roster = feed.get("desk_roster")
     if str(feed.get("version", "")).endswith("persistent-roster") and not roster:
         errors.append("persistent-roster feed missing desk_roster")
@@ -1473,7 +2543,7 @@ def generate(
     if live_prices:
         seed_feed = enrich_seeds_with_price_volume(seed_feed, price_snapshot)
     if live_regime:
-        regime, _snapshot = fetch_market_regime(regime_snapshot)
+        regime, snapshot = fetch_market_regime(regime_snapshot)
         seed_feed = apply_market_sector_context(seed_feed, regime)
     data: dict[str, Any] = {}
     for seed in seed_feed.get("candidates", []):
@@ -1491,11 +2561,24 @@ def generate(
                 f"Big-money/context clues are {str(sm.get('strength', 'context')).lower()} only. "
                 f"The trade still depends on {d['recLine']} and the risk line: {d['plan'].get('Invalidation', 'risk not defined')}."
             )
+    for ticker, candidate in data.items():
+        if publication_is_blocked(candidate):
+            smart_context[ticker] = sanitize_blocked_smart_data(smart_context.get(ticker))
 
     market_regime = deepcopy(seed_feed.get("market_regime", {}))
     default_list, default_ticker = choose_default_list_and_ticker(data, market_regime)
     market_regime["default_view"] = default_list.replace("_", " ")
     desk_note = build_desk_note(data, market_regime, default_list, default_ticker)
+
+    board = None
+    if live_regime:
+        # The Market page's board never costs a refresh (final review I2): any failure leaves it out of the feed.
+        try:
+            board = market_board.build_market_board(snapshot.get("results", {}), fetch_board_fund, load_sector_map(),
+                                                    board_tickers(data, seed_feed, active_plan_tickers()))
+        except Exception as exc:  # noqa: BLE001
+            print(f"market_board: left out of the feed ({type(exc).__name__}: {str(exc)[:200]})", file=sys.stderr)
+            board = None
 
     scanner_seed = str(seed_feed.get("version", "")).startswith("scan-")
     feed = {
@@ -1512,16 +2595,19 @@ def generate(
             else "generate_signals.py seeded-v1"
         ),
         "market_regime": market_regime,
+        **({"market_board": board} if board is not None else {}),
         "desk_note": desk_note,
         "default_list": default_list,
         "default_ticker": default_ticker,
         "data": data,
         "smartData": smart_context,
         "team_ideas": deepcopy(seed_feed.get("team_ideas", {})),
+        "watch": deepcopy(seed_feed.get("watch", {})),
         "desk_roster": deepcopy(seed_feed.get("desk_roster", {})),
         "price_volume_snapshot": str(price_snapshot) if live_prices and price_snapshot else None,
         "market_regime_snapshot": str(regime_snapshot) if live_regime and regime_snapshot else None,
     }
+    attach_plan_proposals(feed)
     validate_feed(feed)
     return feed
 

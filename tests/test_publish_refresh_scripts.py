@@ -45,6 +45,18 @@ class PublishRefreshScriptsTests(unittest.TestCase):
             self.assertIn(f"secrets.{name}", self.workflow)
         self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", self.workflow)
         self.assertNotIn("systemctl", self.workflow)
+        pull_request = self.workflow.split("pull_request:", 1)[1].split("concurrency:", 1)[0]
+        for name in (
+            "corporate_action_integrity.py",
+            "generate_signals.py",
+            "market_board.py",
+            "market_data_verification.py",
+            "next_open_plans.py",
+            "reliability_decisions.py",
+            "reliability_observations.py",
+            "universe_scan.py",
+        ):
+            self.assertIn(f"- {name}", pull_request)
 
     def test_publish_script_backs_up_then_installs_only_the_four_scripts(self):
         remote = self.publish.split("cat <<'REMOTE'", 1)[1].split("REMOTE", 1)[0]

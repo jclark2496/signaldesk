@@ -23,9 +23,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from tests.live_script_import_seam import install
-
-install()
 TARGET_MODEL_VERSION = "observed_resistance_v2"
 TIMESTAMPED_COPY = re.compile(r"_\d{8}T\d{6}Z\.json$")
 
