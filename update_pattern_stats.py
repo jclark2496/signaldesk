@@ -3,7 +3,6 @@
 
 Reads latest deduped outcomes plus original snapshots, then writes:
   - results/pattern_stats.json
-  - results/pattern_stats_<timestamp>.json
 
 This does not fabricate win rates. Buckets with no completed outcomes are marked
 `pending_only` with explicit sample counts.

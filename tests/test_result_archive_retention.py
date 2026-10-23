@@ -161,18 +161,16 @@ class ResultArchiveRetentionTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn("signal_snapshots_${TARGET_MODEL_VERSION}.jsonl", script)
                 self.assertIn("signal_snapshots_${TARGET_MODEL_VERSION}_latest.json", script)
-                # The live runners still pass a timestamped path into the embedded
-                # script. They do not write that file.
-                self.assertIn('SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"', script)
+                self.assertNotIn("SNAPSHOT_RUN=", script)
+                self.assertNotIn('signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json', script)
 
                 args, body = heredoc_that_writes_snapshots(script)
                 argv_uses = {int(index) for index in re.findall(r"sys\.argv\[(\d+)\]", body)}
                 self.assertEqual(argv_uses, set(range(1, len(args) + 1)))
-                self.assertIn("snapshot_run_path", body)
+                self.assertNotIn("snapshot_run_path", body)
+                self.assertNotIn("snapshot_run", body)
                 self.assertIn('snapshot_log_path.open("a")', body)
                 self.assertIn("snapshot_latest_path.write_text", body)
-                self.assertNotIn("snapshot_run_path.write_text", body)
-                self.assertNotIn("snapshot_run_path.write_bytes", body)
 
     def _run_outcomes(self, results: Path, snapshots: Path, outcomes: Path, latest: Path) -> dict:
         with redirect_stdout(io.StringIO()) as captured:

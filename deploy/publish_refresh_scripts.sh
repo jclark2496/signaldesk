@@ -23,6 +23,29 @@ FILES=(
   update_pattern_stats.py
   update_signal_outcomes.py
 )
+# SSH temp paths. These stay global and start empty. The EXIT trap runs after
+# publish returns, where a function-local name is unset and `set -u` aborts the
+# job even though the install already succeeded. Do not declare either local.
+keyfile=
+known=
+
+cleanup_ssh_files() {
+  # Skip a path this run never created. The if keeps this function at
+  # status 0 when the names are empty, so the trap does not replace the
+  # script's own exit status.
+  if [ -n "${keyfile:-}" ]; then
+    rm -f -- "$keyfile"
+  fi
+  if [ -n "${known:-}" ]; then
+    rm -f -- "$known"
+  fi
+}
+trap cleanup_ssh_files EXIT
+
+create_ssh_temp_files() {
+  keyfile=$(mktemp)
+  known=$(mktemp)
+}
 
 error() {
   echo "::error::$*" >&2
@@ -227,10 +250,7 @@ publish() {
   fi
 
   local port=${VPS_SSH_PORT:-22}
-  local keyfile known
-  keyfile=$(mktemp)
-  known=$(mktemp)
-  trap 'rm -f "$keyfile" "$known"' EXIT
+  create_ssh_temp_files
   umask 077
   printf '%s\n' "$VPS_SSH_KEY" | sed 's/\r$//' >"$keyfile"
   if ! grep -q 'PRIVATE KEY' "$keyfile"; then
@@ -380,6 +400,55 @@ self_test() {
       exit 1
     fi
   done
+
+  # The failing deploy set the trap on function-local names, returned from
+  # publish, then died at EXIT with "keyfile: unbound variable". Recreate that
+  # return-then-exit path under this script's own `set -u`.
+  if grep -Eq 'local[[:space:]]+([^;#]*[[:space:]])?(keyfile|known)\b' "$0"; then
+    echo "keyfile and known must stay global so the EXIT trap can see them" >&2
+    exit 1
+  fi
+  if grep -Eq 'trap .*["'"'"']\$\{?keyfile' "$0"; then
+    echo "the EXIT trap must call cleanup_ssh_files, not expand keyfile itself" >&2
+    exit 1
+  fi
+  local trap_dir trap_out trap_err trap_status key_path known_path
+  trap_dir=$(mktemp -d)
+  trap_err=$trap_dir/err
+  set +e
+  trap_out=$(bash "$0" --check-trap 2>"$trap_err")
+  trap_status=$?
+  set -e
+  key_path=$(printf '%s\n' "$trap_out" | sed -n '1p')
+  known_path=$(printf '%s\n' "$trap_out" | sed -n '2p')
+  if [ "$trap_status" -ne 0 ] || grep -q 'unbound variable' "$trap_err"; then
+    echo "cleanup trap failed under set -u after the function returned" >&2
+    printf '%s\n' "$trap_err" >&2
+    rm -rf -- "$trap_dir"
+    exit 1
+  fi
+  case "$key_path" in
+    /tmp/*) ;;
+    *)
+      echo "trap probe did not report a temp key file" >&2
+      rm -rf -- "$trap_dir"
+      exit 1
+      ;;
+  esac
+  case "$known_path" in
+    /tmp/*) ;;
+    *)
+      echo "trap probe did not report a temp known-hosts file" >&2
+      rm -rf -- "$trap_dir"
+      exit 1
+      ;;
+  esac
+  if [ "$key_path" = "$known_path" ] || [ -e "$key_path" ] || [ -e "$known_path" ]; then
+    echo "cleanup trap left SSH temp files behind" >&2
+    rm -rf -- "$trap_dir"
+    exit 1
+  fi
+  rm -rf -- "$trap_dir"
   check_bytes >/dev/null
   echo "publish refresh scripts self-test passed"
 }
@@ -393,6 +462,12 @@ case "${1:-}" in
     ;;
   --self-test)
     self_test
+    ;;
+  --check-trap)
+    # Create the same temp files publish uses, print them, and return.
+    # The top-level EXIT trap has to remove them after this function is gone.
+    create_ssh_temp_files
+    printf '%s\n' "$keyfile" "$known"
     ;;
   "")
     publish

@@ -16,7 +16,6 @@ GENERATED_FEED="$ROOT/signals.json"
 SUMMARY="$RUN_DIR/refresh_${TS}.json"
 LOG_COPY="$RUN_DIR/refresh_${TS}.pipeline.log"
 SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
-SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
 SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
 ROSTER_OBSERVATIONS="$RESULT_DIR/roster_observations_v2.jsonl"
@@ -35,22 +34,21 @@ python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/reliability_decisions.py" 
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
 "$ROOT/generate_signals.py" --seed "$CANDIDATES" --out "$GENERATED_FEED" --no-sidecar --live-regime
 
-python3 - "$GENERATED_FEED" "$UI_HTML" "$SUMMARY" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
+python3 - "$GENERATED_FEED" "$UI_HTML" "$SUMMARY" "$SNAPSHOT_LOG" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
 import json
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, sys.argv[7])
+sys.path.insert(0, sys.argv[6])
 from target_integrity import classify_observed_target
 
 feed_path = Path(sys.argv[1])
 html_path = Path(sys.argv[2])
 summary_path = Path(sys.argv[3])
 snapshot_log_path = Path(sys.argv[4])
-snapshot_run_path = Path(sys.argv[5])
-snapshot_latest_path = Path(sys.argv[6])
+snapshot_latest_path = Path(sys.argv[5])
 feed = json.loads(feed_path.read_text())
 html = html_path.read_text()
 data = feed.get("data", {})
