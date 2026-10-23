@@ -16,8 +16,8 @@ SUMMARY="$RUN_DIR/refresh_${TS}.json"
 LOG="$RUN_DIR/refresh_${TS}.log"
 NOTE_MD="$RUN_DIR/desk_note_${TS}.md"
 NOTE_LATEST="$RUN_DIR/desk_note_latest.md"
+# History is the append-only ledger. The latest file is only the current run.
 SNAPSHOT_LOG="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}.jsonl"
-SNAPSHOT_RUN="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_${TS}.json"
 SNAPSHOT_LATEST="$RESULT_DIR/signal_snapshots_${TARGET_MODEL_VERSION}_latest.json"
 PATTERN_STATS="$RESULT_DIR/pattern_stats.json"
 ROSTER_OBSERVATIONS="$RESULT_DIR/roster_observations_v2.jsonl"
@@ -88,14 +88,14 @@ python3 -m py_compile "$ROOT/universe_scan.py" "$ROOT/market_data_verification.p
 "$ROOT/update_smart_money_context.py" --seed "$CANDIDATES" --out "$ROOT/smart_money_context.json" --funds "$ROOT/institutional_13f_context.json"
 "$ROOT/generate_signals.py" --seed "$CANDIDATES" --live-regime
 
-python3 - "$LOCAL_FEED" "$UI_HTML" "$SUMMARY" "$DEPLOY" "$NOTE_MD" "$NOTE_LATEST" "$SNAPSHOT_LOG" "$SNAPSHOT_RUN" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
+python3 - "$LOCAL_FEED" "$UI_HTML" "$SUMMARY" "$DEPLOY" "$NOTE_MD" "$NOTE_LATEST" "$SNAPSHOT_LOG" "$SNAPSHOT_LATEST" "$ROOT" <<'PY'
 import json
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, sys.argv[10])
+sys.path.insert(0, sys.argv[9])
 from target_integrity import classify_observed_target
 
 feed_path = Path(sys.argv[1])
@@ -105,8 +105,7 @@ deploy = sys.argv[4] == "1"
 note_md_path = Path(sys.argv[5])
 note_latest_path = Path(sys.argv[6])
 snapshot_log_path = Path(sys.argv[7])
-snapshot_run_path = Path(sys.argv[8])
-snapshot_latest_path = Path(sys.argv[9])
+snapshot_latest_path = Path(sys.argv[8])
 feed = json.loads(feed_path.read_text())
 html = html_path.read_text()
 
@@ -389,9 +388,8 @@ with snapshot_log_path.open("a") as f:
     for record in records:
         f.write(json.dumps(record, sort_keys=True) + "\n")
 snapshot_payload = {"generated_at": feed.get("generated_at"), "captured_at": summary["generated_at"], "count": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "records": records}
-snapshot_run_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
 snapshot_latest_path.write_text(json.dumps(snapshot_payload, indent=2) + "\n")
-print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "snapshot_log": str(snapshot_log_path), "snapshot_run": str(snapshot_run_path)}, indent=2))
+print(json.dumps({"ledger_appended": True, "snapshot_records": len(records), "skipped_no_target": skipped_no_target, "skipped_invalid_target": skipped_invalid_target, "snapshot_log": str(snapshot_log_path), "snapshot_latest": str(snapshot_latest_path)}, indent=2))
 PY
 
 if [[ "$LIMIT" == "20" ]]; then

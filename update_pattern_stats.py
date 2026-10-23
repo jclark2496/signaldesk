@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build local Pattern History stats for Signal Desk.
 
-Reads latest deduped outcomes plus original snapshots, then writes:
-  - results/pattern_stats.json
-  - results/pattern_stats_<timestamp>.json
+Reads latest deduped outcomes plus original snapshots, then writes
+results/pattern_stats.json. The append-only snapshot and outcome ledgers are
+the history; this command does not keep a timestamped copy of the stats.
 
 This does not fabricate win rates. Buckets with no completed outcomes are marked
 `pending_only` with explicit sample counts.
@@ -320,12 +320,9 @@ def run(args: argparse.Namespace) -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2) + "\n")
-    run_path = args.out.parent / f"pattern_stats_{now.strftime('%Y%m%dT%H%M%SZ')}.json"
-    run_path.write_text(json.dumps(payload, indent=2) + "\n")
     print(json.dumps({
         "ok": True,
         "out": str(args.out),
-        "run_file": str(run_path),
         "snapshot_count": len(snapshots),
         "outcome_count": len(latest_outcomes),
         "raw_observation_count": len(raw_rows),

@@ -5,6 +5,9 @@ Reads the active target-model-versioned snapshot ledger and writes matching:
   - append-only changed/new outcomes
   - latest outcome per snapshot_id
 
+The latest file is overwritten in place. A full timestamped copy is not
+written; the append-only outcome log is the history.
+
 This is intentionally conservative. Daily bars cannot prove intraday order when
 entry/stop/target are all touched in the same candle, so those cases are marked
 ambiguous instead of wins.
@@ -31,7 +34,6 @@ TARGET_MODEL_VERSION = "observed_resistance_v2"
 SNAPSHOT_LOG = RESULT_DIR / f"signal_snapshots_{TARGET_MODEL_VERSION}.jsonl"
 OUTCOME_LOG = RESULT_DIR / f"signal_outcomes_{TARGET_MODEL_VERSION}.jsonl"
 OUTCOME_LATEST = RESULT_DIR / f"signal_outcomes_{TARGET_MODEL_VERSION}_latest.json"
-OUTCOME_RUN_PREFIX = f"signal_outcomes_{TARGET_MODEL_VERSION}_"
 
 
 def parse_dt(value: str | None) -> datetime | None:
@@ -358,10 +360,6 @@ def run(args: argparse.Namespace) -> int:
     }
     if not args.dry_run:
         args.latest.write_text(json.dumps(latest_payload, indent=2) + "\n")
-        run_path = args.results_dir / f"{OUTCOME_RUN_PREFIX}{now.strftime('%Y%m%dT%H%M%SZ')}.json"
-        run_path.write_text(json.dumps(run_payload, indent=2) + "\n")
-    else:
-        run_path = None
 
     print(json.dumps({
         "ok": not errors,
@@ -370,7 +368,6 @@ def run(args: argparse.Namespace) -> int:
         "changed_appended": len(changed),
         "outcome_log": str(args.outcomes),
         "latest": str(args.latest),
-        "run_file": str(run_path) if run_path else None,
         "summary": run_payload["summary"],
         "errors": errors,
     }, indent=2))
