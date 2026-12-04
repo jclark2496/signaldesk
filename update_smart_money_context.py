@@ -32,7 +32,7 @@ DEFAULT_13F = ROOT / "institutional_13f_context.json"
 CACHE = Path(os.environ.get("SIGNAL_SMART_CACHE", "/tmp/signal-desk-smart-money-cache"))
 KADOA_REPO = CACHE / "congress-trading-monitor"
 KADOA_URL = "https://github.com/kadoa-org/congress-trading-monitor"
-UA = "Mozilla/5.0 Hermes Signal Desk Smart Money contact you@example.com"
+UA = os.environ.get("SMART_MONEY_USER_AGENT", "Mozilla/5.0 Signal Desk Smart Money contact you@example.com")
 
 
 def load_json(path: Path, default=None):

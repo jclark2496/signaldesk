@@ -1,6 +1,6 @@
 # SignalDesk
 
-Private, decision-first market research desk for ranking candidate setups, reviewing trade plans, and routing team-submitted tickers through a quality-gated analysis pipeline.
+Decision-first market research desk for ranking candidate setups, reviewing trade plans, and routing team-submitted tickers through a quality-gated analysis pipeline.
 
 > **Research software only.** SignalDesk does not connect to a brokerage, place trades, or guarantee data completeness. It is not financial advice.
 
@@ -37,7 +37,7 @@ The home board contains ranked day-trade, swing, Team Ideas, and trap-warning li
 - Production: `https://signal.sandalsrocks.com/` behind an authenticated gateway
 - Runtime: Python standard library plus shell tooling; no application package install is required
 - Browser QA: Playwright is used only for development verification
-- Repository visibility: private
+- Repository visibility: public, MIT licensed
 
 ### Data honesty
 
@@ -120,7 +120,7 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
 ├── update_signal_outcomes.py       # snapshot outcome evaluation
 ├── update_pattern_stats.py         # aggregate history buckets
 ├── embed_signaldesk_data.py        # embeds feed fallback into the standalone UI
-├── run_signal_desk_refresh.sh      # safe local refresh; optional explicit deploy
+├── run_signal_desk_refresh.sh      # local-only refresh
 ├── run_signal_desk_refresh_vps.sh  # production-host refresh pipeline
 ├── verify_signaldesk_deploy.py     # static deployment integrity checks
 ├── verify_fullview_foundation.py   # responsive interaction and content checks
@@ -158,6 +158,17 @@ python3 -m pip install -r requirements-dev.txt
 python3 -m playwright install chromium
 ```
 
+## What you can run
+
+Two parts run on your own machine with no accounts or keys:
+
+- **The page.** Serve `web/` and open it (step 1 below). It renders from the feed embedded in `web/index.html`.
+- **The daily refresh.** `./run_signal_desk_refresh.sh` (step 2) pulls public market and disclosure data and rebuilds the feed. Set `SEC_USER_AGENT` and `SMART_MONEY_USER_AGENT` to a User-Agent with your own contact address first; SEC asks for one.
+
+The rest depends on private services and is published for reading, not for running as is: the gateway in `deploy/team-ideas/` (it expects a sign-in proxy in front), the member tools in `deploy/live-member-tools/` and the operator in `deploy/operator/` (they need an agent runtime, model accounts and a chat bridge), and the workflows in `.github/workflows/` (they publish to the owner's server and need its secrets).
+
+Yahoo and OpenInsider are public pages, not contractual APIs. Respect their terms and keep request rates low.
+
 ## Quick start
 
 ### 1. Serve the checked-in UI
@@ -186,7 +197,7 @@ The default is intentionally **local-only**. It:
 6. appends research snapshots, one locked 15+5 roster observation, and a read-only roster review
 7. refreshes outcome statistics and embeds the current feed and pattern statistics into `web/index.html`
 
-The command makes real network requests and may take several minutes. Do not add `--deploy` unless a production release was explicitly approved.
+The command makes real network requests and may take several minutes. It never deploys; production publishes from GitHub Actions.
 
 `--limit N` overrides the total Core + On Deck target for a diagnostic run. It must be at least the configured Core count. With the default 15-stock roster, `--limit 18` means 15 Core + three On Deck; it no longer means 18 rotating discoveries. Non-20 diagnostic runs are deliberately excluded from persistent roster-review history so the 15+5 contract cannot be contaminated.
 
@@ -345,7 +356,7 @@ See `PRODUCT.md` and `CLAUDE.md` before changing UI structure or data semantics.
 
 ## Security and privacy
 
-This repository is private because it contains the implementation and deployment topology of a private research tool. Even in a private repository:
+The running desk is private and sits behind sign-in; this repository is its public source. When you change it:
 
 - never commit credentials or cookies
 - never commit user-submitted Team Ideas
@@ -355,4 +366,4 @@ This repository is private because it contains the implementation and deployment
 
 ## License
 
-Private, proprietary project. No license is granted for redistribution or third-party use.
+MIT. See `LICENSE`.

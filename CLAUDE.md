@@ -46,7 +46,7 @@ A clean checkout can render the feed embedded in `web/index.html`. A local refre
 ./run_signal_desk_refresh.sh --limit 18
 ```
 
-The refresh makes outbound requests to market/public-disclosure sources and can take time. The script is local-only unless `--deploy` is explicitly passed.
+The refresh makes outbound requests to market/public-disclosure sources and can take time. The script is local-only; production publishes from GitHub Actions.
 
 ## Verification
 

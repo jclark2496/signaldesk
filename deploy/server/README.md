@@ -12,10 +12,8 @@ server and are owned by root.
   installed and owned by `root:root`.
 - **Invoked by:** `signaldesk-deploy`, via sudo, with **no arguments**. The
   built page is piped to it on stdin; it never reads a path from the caller.
-- **sudoers entry** (sudo refuses any arguments):
-  ```
-  (sudoers rule omitted)
-  ```
+- **sudoers entry:** one rule that lets the deploy user run only this wrapper,
+  with no arguments. The exact line is kept on the server, not in this repository.
 - **What it does:** holds `/opt/signal.sandalsrocks.com/refresh.lock`
   (`flock -w 900`) for the whole publish, embeds the live feed/pattern stats
   the same way the refresh does, fails closed unless the page's stripped

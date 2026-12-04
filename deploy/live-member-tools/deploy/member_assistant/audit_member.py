@@ -19,7 +19,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 PROFILE = Path("/var/lib/signaldesk-member/hermes")
-GROUP_JID = "000000000000000000@g.us"
+GROUP_JID = os.environ.get("SIGNALDESK_WHATSAPP_GROUP_JID", "000000000000000000@g.us")
 
 
 def check(condition: bool, message: str) -> None:

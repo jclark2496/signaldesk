@@ -24,15 +24,13 @@ ROSTER_OBSERVATION_LATEST="$RESULT_DIR/roster_observations_v2_latest.json"
 ROSTER_REVIEW_LATEST="$RESULT_DIR/roster_review_latest.json"
 DEPLOY=0
 LIMIT=20
-VPS_HOST="deploy-user@your-server"
-VPS_DIR="/var/www/signal.sandalsrocks.com"
 
 usage() {
   cat <<'USAGE'
 Signal Desk refresh
 
 Usage:
-  run_signal_desk_refresh.sh [--deploy] [--limit N]
+  run_signal_desk_refresh.sh [--limit N]
 
 Default behavior is safe/local-only:
   1. scan broad starter universe
@@ -42,7 +40,6 @@ Default behavior is safe/local-only:
   5. write run summary under signal-desk-data/runs/
 
 Options:
-  --deploy   Copy index.html + signals.json to the Signal Desk VPS after validation passes
   --limit N  Total Core + On Deck candidates to keep (default: 20)
 USAGE
 }
@@ -50,8 +47,8 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --deploy)
-      DEPLOY=1
-      shift
+      echo "ERROR: --deploy was removed. This script is local-only; production publishes from GitHub Actions." >&2
+      exit 2
       ;;
     --limit)
       LIMIT="${2:-}"
@@ -405,21 +402,5 @@ if [[ -f "$LOCAL_PATTERN_STATS" ]]; then
   EMBED_ARGS+=(--pattern-stats "$LOCAL_PATTERN_STATS")
 fi
 "$ROOT/embed_signaldesk_data.py" "${EMBED_ARGS[@]}"
-
-if [[ "$DEPLOY" == "1" ]]; then
-  echo "Validation passed; deploying to $VPS_HOST:$VPS_DIR"
-  scp "$UI_HTML" "$VPS_HOST:$VPS_DIR/index.html"
-  scp "$LOCAL_FEED" "$VPS_HOST:$VPS_DIR/signals.json"
-  if [[ -f "$PATTERN_STATS" ]]; then
-    scp "$PATTERN_STATS" "$VPS_HOST:$VPS_DIR/pattern_stats.json"
-  fi
-  if [[ -f "$LOCAL_ROSTER_REVIEW" ]]; then
-    scp "$LOCAL_ROSTER_REVIEW" "$VPS_HOST:$VPS_DIR/roster_review.json"
-  fi
-  ssh "$VPS_HOST" "chown www-data:www-data '$VPS_DIR/index.html' '$VPS_DIR/signals.json' '$VPS_DIR/pattern_stats.json' '$VPS_DIR/roster_review.json' 2>/dev/null || true"
-  REMOTE_VERIFY="/tmp/signaldesk-verify-${TS}.py"
-  scp "$ROOT/verify_signaldesk_deploy.py" "$VPS_HOST:$REMOTE_VERIFY"
-  ssh "$VPS_HOST" "python3 '$REMOTE_VERIFY' '$VPS_DIR'; status=\$?; rm -f '$REMOTE_VERIFY'; exit \$status"
-fi
 
 printf '[%s] Signal Desk refresh complete. Summary: %s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$SUMMARY"
