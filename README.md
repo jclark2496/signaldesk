@@ -1,64 +1,94 @@
-# SignalDesk
+<h1 id="signaldesk">
+  <picture>
+    <source media="(max-width: 650px) and (prefers-color-scheme: dark)" srcset="docs/readme/cover-mobile-dark.jpg">
+    <source media="(max-width: 650px)" srcset="docs/readme/cover-mobile-light.jpg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/cover-dark.jpg">
+    <img src="docs/readme/cover-light.jpg" alt="SignalDesk: a stock research desk that gives each stock a call after the close, beside its research page for TSLA with the plan, the stop and today’s session">
+  </picture>
+</h1>
 
-Decision-first market research desk for ranking candidate setups, reviewing trade plans, and routing team-submitted tickers through a quality-gated analysis pipeline.
+**SignalDesk is a stock research desk that ranks candidate setups, writes a trade plan for each, and shows the checks behind every call.** The running desk is private and sits behind sign-in for a small group; this repository is its public source.
+
+Market and public-disclosure data are easy to find and hard to turn into a decision. SignalDesk answers the practical questions for each stock: buy, wait, avoid or investigate; what trigger would make the setup actionable; where the stop, targets and invalidation line sit; whether the reward justifies the risk; and what event, liquidity or data-quality condition blocks the trade. Incomplete data is treated as a product state, not hidden behind optimistic copy.
 
 > **Research software only.** SignalDesk does not connect to a brokerage, place trades, or guarantee data completeness. It is not financial advice.
 
-## What it does
+| Stage | Runs on | Tested | License |
+| --- | --- | --- | --- |
+| Live, behind sign-in, refreshed 4:45 PM New York time on weekdays | Python 3.11+ standard library, Bash, one self-contained HTML page | Python unit tests, Playwright browser checks, a rendered WCAG contrast audit | MIT |
 
-SignalDesk turns market and public-disclosure data into a compact research workspace designed to answer practical questions:
+**[Run the page and the refresh](#quickstart)** · [Reference: testing, gateway, roster, deployment](docs/reference.md) · [Build note on forkthis](https://forkthis.ai/signaldesk/)
 
-- Is this a **buy, wait, avoid, or investigate** candidate?
-- What exact trigger would make the setup actionable?
-- Where are the stop, targets, and invalidation line?
-- Does the expected reward justify the risk?
-- What event, liquidity, or data-quality condition blocks the trade?
-- Are corporate insiders, public officials, or institutions adding useful context?
-- How have comparable tracked setups performed once enough outcomes close?
+## What it can do
 
-The current UI is a self-contained HTML application with five ticker tabs:
+- **Read a call for each stock.** The ticker workspace has one command header with the action, trigger condition, invalidation, Now, Stop, T1, reward/risk and trigger distance. Ranking evidence is collapsed by default.
+- **Work through five tabs per ticker.** **Trade Plan** (plain-English decision, entry rule, risk rule, targets, blockers and next confirmation), **Technicals** (chart, price structure, volume, levels and setup checks), **Smart Money** (corporate-insider, public-disclosure and SEC 13F context), **Data Tape** (catalysts, news, key levels and a clearly labeled sample intraday-tape surface) and **History** (tracked outcome buckets with explicit sample-size and completion disclosures).
+- **Scan the home board.** Ranked day-trade, swing, Team Ideas and trap-warning lists. Coverage is 15 persistent Core stocks, five rotating On Deck discoveries, and independently protected Team Ideas.
+- **Submit a Team Idea.** A ticker, a setup type and a short reason. It runs through the normal pipeline and quality gates; submission alone never creates a buy recommendation.
+- **See how fresh the data is.** Data-health states distinguish current, stale, saved-fallback, partial pattern-history and failed-refresh conditions.
+- **Review the roster, read-only.** The `Roster review` drawer shows evidence progress, candidate and incumbent comparison, rationale, and the projected Core roster when a swap warrants review. Swaps themselves need a named human approver at the command line.
+- **Use it on a phone or a desk.** Mobile is decision-first: compact regime context, three initial candidates, and direct trigger, R/R and blocker rows. Desktop keeps the full ranked list and fully expanded workspace. Light and dark themes share the same information hierarchy.
 
-1. **Trade Plan** — plain-English decision, entry rule, risk rule, targets, blockers, and next confirmation
-2. **Technicals** — chart, price structure, volume, levels, and setup checks
-3. **Smart Money** — corporate-insider, public-disclosure, and SEC 13F context
-4. **Data Tape** — catalysts, news, key levels, and a clearly labeled sample intraday-tape surface
-5. **History** — tracked outcome buckets with explicit sample-size and completion disclosures
+## See it
 
-The home board contains ranked day-trade, swing, Team Ideas, and trap-warning lists. Light and dark themes share the same information hierarchy and accessibility requirements.
+<p align="center">
+  <img src="docs/screenshots/stock.jpg" width="820" alt="The TSLA page: a running plan to hold above the stop and sell by Monday’s close, the checks behind the call, today’s session with the stop drawn, and who’s trading it among insiders, members of Congress and funds">
+</p>
 
-## Current status
+The only names on screen are public filers.
 
-- UI baseline: `1.49-persistent-core-desk`
-- Coverage model: 15 persistent Core stocks, five rotating On Deck discoveries, and independently protected Team Ideas.
-- Mobile is decision-first: compact regime context, three initial candidates, direct trigger/R/R/blocker rows, and deliberate disclosures for price/volume/levels, market depth, the level map, trade rules, and management.
-- Desktop preserves the full ranked list and fully expanded ticker workspace.
-- The ticker workspace has one authoritative command header for action, trigger condition, invalidation, Now, Stop, T1, reward/risk, and trigger distance; ranking evidence is collapsed by default.
-- Data-health states explicitly distinguish current, stale, saved-fallback, partial pattern-history, and failed-refresh conditions.
-- Production: `https://signal.sandalsrocks.com/` behind an authenticated gateway
-- Runtime: Python standard library plus shell tooling; no application package install is required
-- Browser QA: Playwright is used only for development verification
-- Repository visibility: public, MIT licensed
+## Quickstart
 
-### Data honesty
+### What you can run
 
-SignalDesk can influence real-money decisions, so incomplete data is treated as a product state rather than hidden behind optimistic copy.
+Two parts run on your own machine with no accounts or keys:
 
-| Surface | Current source/state |
-|---|---|
-| Daily and intraday price/volume | Yahoo public chart endpoints |
-| News and event-calendar inputs | Yahoo public search/quote-summary endpoints |
-| Corporate-insider context | OpenInsider with links back to public filings when available |
-| Public-official disclosures | `kadoa-org/congress-trading-monitor` public dataset |
-| Institutional context | SEC Form 13F datasets and filing links |
-| Team Ideas | Authenticated shared queue, analyzed by the normal pipeline |
-| Outcome history | Versioned `observed_resistance_v2` snapshot/outcome ledger with completed and pending counts |
-| Intraday time-and-sales tape | **Sample layout data; visibly labeled `SAMPLE DATA`** |
+- **The page.** Serve `web/` and open it (step 1 below). It renders from the feed embedded in `web/index.html`.
+- **The daily refresh.** `./run_signal_desk_refresh.sh` (step 2) pulls public market and disclosure data and rebuilds the feed. Set `SEC_USER_AGENT` and `SMART_MONEY_USER_AGENT` to a User-Agent with your own contact address first; SEC asks for one.
 
-These upstream interfaces can be delayed, incomplete, rate-limited, or changed without notice. The scanner preserves fallback/error states instead of silently converting missing data into a positive signal.
+The rest depends on private services and is published for reading, not for running as is: the gateway in `deploy/team-ideas/` (it expects a sign-in proxy in front), the member tools in `deploy/live-member-tools/` and the operator in `deploy/operator/` (they need an agent runtime, model accounts and a chat bridge), and the workflows in `.github/workflows/` (they publish to the owner's server and need its secrets).
 
-`observed_resistance_v2` evidence is accepted only when Target 1 carries the expected version and observed-resistance source, belongs to the recorded resistance set, satisfies `stop < entry < target1`, and has an R multiple that recomputes from those levels. The same contract is enforced before an active BUY, before snapshot append, and during outcome evaluation.
+Yahoo and OpenInsider are public pages, not contractual APIs. Respect their terms and keep request rates low.
 
-## Architecture
+### Requirements
+
+- Python 3.11 or newer, and Bash
+- Network access to the market and public-disclosure sources
+- `git`, for the congressional-disclosure dataset cache
+
+The scanner and gateway use the Python standard library; no runtime `pip install` is required. Playwright with Chromium and Node.js are needed only for the development checks in [docs/reference.md](docs/reference.md#testing).
+
+### 1. Serve the checked-in page
+
+On your machine, from the repository root:
+
+```bash
+python3 -m http.server 8771 --directory web
+```
+
+Open `http://127.0.0.1:8771/`. `web/index.html` contains an embedded feed fallback, so the page renders in a clean checkout before any refresh. Generated `web/signals.json` and `web/pattern_stats.json` take precedence when present.
+
+### 2. Generate a fresh local feed
+
+Same machine, with your own contact address in both User-Agents:
+
+```bash
+export SEC_USER_AGENT="SignalDesk/1.0 contact you@example.com"
+export SMART_MONEY_USER_AGENT="SignalDesk/1.0 contact you@example.com"
+./run_signal_desk_refresh.sh
+```
+
+The default is local-only. It compiles the pipeline, analyzes the Core stocks, ranks five On Deck discoveries and includes active Team Ideas, updates SEC 13F and insider/public-disclosure context, generates and validates `signals.json`, appends research snapshots and one roster observation, then refreshes outcome statistics and embeds the feed into `web/index.html`. It makes real network requests, may take several minutes, and never deploys.
+
+### 3. Use an isolated Team Ideas store
+
+```bash
+cp team_ideas.example.json team_ideas.json
+```
+
+`team_ideas.json` is ignored by Git. Never replace the example with real submissions.
+
+## How it’s built
 
 ```text
 Authenticated browser
@@ -82,288 +112,55 @@ Team Ideas store -> refresh runner -> refresh pipeline -+
                             signals + outcome snapshots
 ```
 
-### Team Ideas lifecycle
+- **`web/index.html`.** The canonical, self-contained UI. One deployable file keeps releases simple.
+- **`universe_scan.py` and `generate_signals.py`.** The candidate scan and raw market context, then scoring, decisions, quality gates and the final feed.
+- **`update_13f_context.py`, `update_smart_money_context.py`.** SEC institutional context, and insider and public-disclosure context.
+- **`update_signal_outcomes.py`, `update_pattern_stats.py`.** Snapshot outcome evaluation and the aggregate history buckets.
+- **`desk_roster.json`, `roster_review.py`, `roster_swap.py`.** Durable Core membership and On Deck capacity, a locked observation ledger with a read-only swap review, and a deterministic dry-run/apply swap executor.
+- **`deploy/team-ideas/`.** The gateway (authentication, static server, refresh and Team Ideas API), the serialized refresh runner, and a non-secret environment schema.
+- **`verify_*.py`, `check_contrast.py`, `audit_coverage.py`.** Deployment integrity, responsive interaction, rendered WCAG contrast, and a real/fallback/sample and variance audit.
+- **`PRODUCT.md`, `CLAUDE.md`.** Product and design principles, and the engineering contract. Read both before changing UI structure or data semantics.
 
-1. An authenticated user submits a ticker, setup type, and short reason.
-2. The gateway validates and atomically upserts the shared `team_ideas.json` store under a cross-process lock.
-3. The refresh runner marks queued items as analyzing and starts the normal scanner.
-4. Team-submitted tickers are protected from the ordinary ranking limit while being evaluated.
-5. The generated feed either contains a complete, quality-gated ticker record or reports a data-unavailable/error state.
-6. The UI polls until analysis is complete. Submission alone never creates a buy recommendation.
+Where each surface's data comes from:
 
-## Repository layout
-
-```text
-.
-├── web/
-│   └── index.html                  # canonical self-contained UI
-├── deploy/team-ideas/
-│   ├── gateway.py                  # authentication, static server, refresh + Team Ideas API
-│   ├── refresh_api_runner.py       # serialized/retried refresh orchestration
-│   └── portal.env.example          # non-secret environment schema
-├── tests/
-│   ├── test_score_component_scales.py
-│   ├── test_smart_money_resilience.py
-│   ├── test_team_ideas_pipeline.py
-│   ├── test_roster_review_pipeline.py
-│   ├── test_risk_reward_integrity.py
-│   ├── test_web_command_header.py
-│   ├── test_web_data_provenance.py
-│   └── test_web_link_safety.py
-├── universe_scan.py                # candidate scan and raw market context
-├── generate_signals.py             # scoring, decisions, quality gates, final feed
-├── desk_roster.json                # durable Core membership and On Deck capacity
-├── roster_review.py                 # locked observation ledger + read-only swap review
-├── roster_swap.py                   # deterministic dry-run/apply swap executor
-├── update_13f_context.py           # SEC institutional context
-├── update_smart_money_context.py   # insider and public-disclosure context
-├── update_signal_outcomes.py       # snapshot outcome evaluation
-├── update_pattern_stats.py         # aggregate history buckets
-├── embed_signaldesk_data.py        # embeds feed fallback into the standalone UI
-├── run_signal_desk_refresh.sh      # local-only refresh
-├── run_signal_desk_refresh_vps.sh  # production-host refresh pipeline
-├── verify_signaldesk_deploy.py     # static deployment integrity checks
-├── verify_fullview_foundation.py   # responsive interaction and content checks
-├── check_contrast.py               # rendered WCAG contrast audit
-├── audit_coverage.py               # real/fallback/sample and variance audit
-├── seed_candidates.json            # curated starter universe
-├── team_ideas.example.json         # empty private-state schema
-├── PRODUCT.md                      # product and design principles
-└── CLAUDE.md                       # agent-facing engineering contract
-```
-
-Generated feeds, user submissions, snapshots, caches, backups, review artifacts, and credentials are deliberately excluded by `.gitignore`.
-
-## Requirements
-
-### Runtime
-
-- Python 3.11 or newer
-- Bash
-- Network access to the configured market/public-disclosure sources
-- `git` for the congressional-disclosure dataset cache
-- `flock`, `systemd`, and a reverse proxy such as Caddy for the current production deployment
-
-The scanner and gateway use the Python standard library. No runtime `pip install` is required.
-
-### Development verification
-
-- Node.js for JavaScript syntax checking
-- Playwright with Chromium for browser tests
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -r requirements-dev.txt
-python3 -m playwright install chromium
-```
-
-## What you can run
-
-Two parts run on your own machine with no accounts or keys:
-
-- **The page.** Serve `web/` and open it (step 1 below). It renders from the feed embedded in `web/index.html`.
-- **The daily refresh.** `./run_signal_desk_refresh.sh` (step 2) pulls public market and disclosure data and rebuilds the feed. Set `SEC_USER_AGENT` and `SMART_MONEY_USER_AGENT` to a User-Agent with your own contact address first; SEC asks for one.
-
-The rest depends on private services and is published for reading, not for running as is: the gateway in `deploy/team-ideas/` (it expects a sign-in proxy in front), the member tools in `deploy/live-member-tools/` and the operator in `deploy/operator/` (they need an agent runtime, model accounts and a chat bridge), and the workflows in `.github/workflows/` (they publish to the owner's server and need its secrets).
-
-Yahoo and OpenInsider are public pages, not contractual APIs. Respect their terms and keep request rates low.
-
-## Quick start
-
-### 1. Serve the checked-in UI
-
-```bash
-python3 -m http.server 8771 --directory web
-```
-
-Open `http://127.0.0.1:8771/`.
-
-`web/index.html` contains an embedded feed fallback, so the interface renders in a clean checkout even before a local refresh. Generated `web/signals.json` and `web/pattern_stats.json` sidecars take precedence when present.
-
-### 2. Generate a fresh local feed
-
-```bash
-./run_signal_desk_refresh.sh
-```
-
-The default is intentionally **local-only**. It:
-
-1. compiles the pipeline modules
-2. analyzes all configured Core stocks, ranks five On Deck discoveries, and includes active Team Ideas
-3. updates cached SEC 13F context
-4. updates insider/public-disclosure context
-5. generates and validates `signals.json`
-6. appends research snapshots, one locked 15+5 roster observation, and a read-only roster review
-7. refreshes outcome statistics and embeds the current feed and pattern statistics into `web/index.html`
-
-The command makes real network requests and may take several minutes. It never deploys; production publishes from GitHub Actions.
-
-`--limit N` overrides the total Core + On Deck target for a diagnostic run. It must be at least the configured Core count. With the default 15-stock roster, `--limit 18` means 15 Core + three On Deck; it no longer means 18 rotating discoveries. Non-20 diagnostic runs are deliberately excluded from persistent roster-review history so the 15+5 contract cannot be contaminated.
-
-### Persistent desk membership
-
-`desk_roster.json` is configuration, not generated output. Refreshes never rewrite it. Core stocks remain covered when their recommendation changes to Wait or Avoid; only their rank and current setup classification change. On Deck is the rotating discovery lane. Team Ideas are appended without consuming either lane's capacity.
-
-Each successful default refresh with complete 15+5 coverage and a fresh, unanimous Yahoo daily-bar date appends one run to `results/roster_observations_v2.jsonl`, with exactly 15 Core and five On Deck observations. `results/roster_observations_v2_latest.json` mirrors the newest run, while `results/roster_review_latest.json` contains the current read-only review. Version 1 ledgers remain untouched as historical artifacts; v2 uses the actual New York market-session date instead of the refresh timestamp. Weekend, holiday, stale, incomplete, or inconsistent sessions skip roster recording and preserve the previous complete review. The reviewer requires at least five distinct market sessions and three On Deck appearances before it can return `review_swap`; otherwise it returns `insufficient_evidence` or `keep_current_roster`. Ledger reads and writes share one cross-process lock. The reviewer never writes `desk_roster.json`, starts a refresh, or deploys.
-
-Complete reviews are published to the generated `web/roster_review.json` sidecar. The `Roster review` control in the SignalDesk header opens a read-only drawer with evidence progress, candidate/incumbent comparison, rationale, and the projected Core roster when a swap warrants review. Missing or invalid review data produces an unavailable state without blocking market data. Phase 2 has no approve, apply, roster-edit, or deployment control.
-
-### Deterministic roster swaps
-
-`roster_swap.py` is separate from refresh and review generation. It requires the exact proposal ID, promotion ticker, removal ticker, and human approver. The default is a read-only dry-run:
-
-```bash
-python3 roster_swap.py \
-  --proposal results/roster_review_latest.json \
-  --roster desk_roster.json \
-  --audit results/roster_changes_v1.jsonl \
-  --proposal-id roster-... \
-  --candidate TICKER_TO_PROMOTE \
-  --incumbent TICKER_TO_REMOVE \
-  --approved-by jason
-```
-
-After reviewing that output, repeat the exact command with `--apply`. Apply mode writes append-only `planned` and `applied` audit events around an atomic one-for-one roster replacement. Replaying the same audited change is idempotent. The executor does not refresh data, deploy, make network requests, or expose a web approval action.
-
-Production refresh scheduling is defined in `deploy/systemd/signal-desk-refresh.{service,timer}`. It runs at 4:45 PM New York time Monday through Friday, waits up to 15 minutes for the same refresh lock used by the gateway, and retries failures at 15-minute intervals with a bounded four-start limit. It never invokes the swap executor.
-
-### 3. Use an isolated Team Ideas store locally
-
-```bash
-cp team_ideas.example.json team_ideas.json
-```
-
-`team_ideas.json` is ignored by Git. Never replace the example with real submissions.
-
-## Testing
-
-### Python syntax and unit tests
-
-```bash
-python3 -m compileall -q .
-python3 -m unittest discover -s tests -p 'test_*.py' -v
-python3 test_update_13f_context.py
-```
-
-### JavaScript syntax
-
-The UI is intentionally a single deployable file. Extract its final `<script>` and check it with Node:
-
-```bash
-python3 - <<'PY'
-from pathlib import Path
-import re
-
-html = Path("web/index.html").read_text()
-scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
-Path("/tmp/signaldesk-check.js").write_text("\n".join(scripts))
-PY
-node --check /tmp/signaldesk-check.js
-```
-
-### Browser and data-honesty checks
-
-Start the local server in another terminal:
-
-```bash
-python3 -m http.server 8771 --directory web
-```
-
-Then run:
-
-```bash
-python3 verify_fullview_foundation.py
-python3 check_contrast.py
-python3 audit_coverage.py
-python3 audit_coverage.py --variance
-```
-
-These checks cover required trade-plan fields, tab interaction, theme behavior, responsive overflow, page errors, rendered WCAG AA contrast, sample/fallback labeling, and fields that fail to vary across tickers.
-
-### Deployment artifact check
-
-Given a prepared directory containing `index.html`, `signals.json`, and optionally `pattern_stats.json`:
-
-```bash
-python3 verify_signaldesk_deploy.py /path/to/web-root
-```
-
-## Gateway configuration
-
-The production gateway requires secrets supplied outside the repository. Start from `deploy/team-ideas/portal.env.example` and store the populated file with restricted permissions.
-
-Important variables:
-
-| Variable | Purpose |
+| Surface | Current source/state |
 |---|---|
-| `PORTAL_ACCESS_CODE` | Shared portal login code |
-| `PORTAL_SESSION_SECRET` | HMAC secret for signed session cookies |
-| `PORTAL_LOGIN_MAX_FAILURES` / `PORTAL_LOGIN_BACKOFF_*` | Capped progressive login throttling |
-| `SITE_ROOT` | Directory containing deployed web artifacts |
-| `SIGNAL_DESK_REFRESH_RUNNER` | Asynchronous refresh-runner path |
-| `SIGNAL_DESK_REFRESH_STATUS` | Shared refresh status JSON path |
-| `SIGNAL_DESK_REFRESH_START_LOCK` | Cross-process refresh-start/status ownership lock |
-| `SIGNAL_DESK_REFRESH_START_TIMEOUT` | Seconds before an orphaned provisional refresh is recoverable |
-| `SIGNAL_DESK_TEAM_IDEAS` | Private Team Ideas state path |
-| `SIGNAL_DESK_TEAM_IDEAS_LOCK` | Shared gateway/runner transaction lock path |
-| `SIGNAL_DESK_REFRESH_SCRIPT` | VPS refresh pipeline path |
-| `SIGNAL_DESK_REFRESH_LIMIT` | Total Core + On Deck target before protected Team Ideas are added; defaults to 20 |
+| Daily and intraday price/volume | Yahoo public chart endpoints |
+| News and event-calendar inputs | Yahoo public search/quote-summary endpoints |
+| Corporate-insider context | OpenInsider with links back to public filings when available |
+| Public-official disclosures | `kadoa-org/congress-trading-monitor` public dataset |
+| Institutional context | SEC Form 13F datasets and filing links |
+| Team Ideas | Authenticated shared queue, analyzed by the normal pipeline |
+| Outcome history | Versioned `observed_resistance_v2` snapshot/outcome ledger with completed and pending counts |
+| Intraday time-and-sales tape | Sample layout data, visibly labeled `SAMPLE DATA` |
 
-The gateway binds to localhost by default and is intended to sit behind TLS termination. Authentication is enforced before static content and API access, and failed logins receive capped progressive backoff. Session cookies are `HttpOnly`, `Secure`, and `SameSite=Lax`.
+These upstream interfaces can be delayed, incomplete, rate-limited, or changed without notice. The scanner preserves fallback and error states instead of silently converting missing data into a positive signal. Generated feeds, user submissions, snapshots, caches, backups, review artifacts and credentials are excluded by `.gitignore`. The full file tree, the Team Ideas lifecycle and the `observed_resistance_v2` contract are in [docs/reference.md](docs/reference.md).
 
-Production relies on Caddy's default reverse-proxy behavior, which ignores incoming `X-Forwarded-*` values before setting them for the upstream. The gateway consumes a forwarded client address only from a localhost peer and only when it is one valid IP; lists and malformed values collapse to the direct peer key. Do not enable Caddy `trusted_proxies` or place another proxy/CDN in front without reviewing this throttle trust boundary.
+## One design decision
 
-## Deployment model
+**Missing data is a state the page shows, never a reason to say buy.** SignalDesk can influence real-money decisions, so a failed source stays a visible fallback or error, a sample surface is labeled `SAMPLE DATA`, and an outcome percentage always travels with its completed-sample count. Green means cleared, amber conditional, red blocked, and blue is reserved for interaction. Team Ideas stay a review queue, never an endorsement lane.
 
-The current production design separates code, generated state, and served artifacts:
+## Make it yours
 
-- `/opt/signal-desk-data` — scanner and refresh pipeline
-- `/opt/signal.sandalsrocks.com` — gateway runner/status/log state
-- `/var/www/signal.sandalsrocks.com` — deployed `index.html`, `signals.json`, and `pattern_stats.json`
+- **Coverage.** `desk_roster.json` is configuration, not generated output; refreshes never rewrite it. `seed_candidates.json` is the curated starter universe. `--limit N` on the refresh overrides the total Core + On Deck target for a diagnostic run.
+- **Contact address.** `SEC_USER_AGENT` and `SMART_MONEY_USER_AGENT` must carry your own contact address.
+- **Gateway.** Start from `deploy/team-ideas/portal.env.example`, store the populated file outside the repository with restricted permissions, and see the variable table in [docs/reference.md](docs/reference.md#gateway-configuration).
+- **Member tools.** The audit in `deploy/live-member-tools/` reads the chat group it allows from `SIGNALDESK_WHATSAPP_GROUP_JID`; the repository ships only a placeholder.
+- **Roster swaps.** `roster_swap.py` takes the exact proposal ID, promotion ticker, removal ticker and human approver, runs as a read-only dry run by default, and writes append-only audit events with `--apply`. The full command is in [docs/reference.md](docs/reference.md#deterministic-roster-swaps).
 
-A production release should always:
-
-1. create a timestamped backup of the live web root and changed service files
-2. stage files outside the live path
-3. run syntax/unit/static verification on the staged release
-4. promote files atomically where practical
-5. verify gateway and reverse-proxy service health
-6. authenticate through the public URL and exercise the changed workflow
-7. compare deployed and local hashes
-
-Do not commit populated environment files, Team Ideas state, refresh logs, or production snapshots. Do not enable public hosting or remove the authentication gateway without explicit approval.
-
-## Design and accessibility contract
-
-- Decision and trade-plan utility take priority over decorative fintech chrome.
-- Green means cleared, amber means conditional, red means blocked, and blue is reserved for interaction.
-- Prose must remain readable; muted colors are for labels, counts, timestamps, and sources.
-- Preserve visible focus, reduced-motion support, WCAG AA contrast, and zero horizontal overflow at 390px.
-- Cards do not use decorative colored top rules.
-- Pills are small rounded rectangles, not capsules.
-- Team Ideas remain a review queue, never an endorsement lane.
-
-See `PRODUCT.md` and `CLAUDE.md` before changing UI structure or data semantics.
-
-## Known limitations
+## Known limits
 
 - Yahoo and third-party public endpoints are not contractual market-data APIs and can be delayed or unavailable.
-- Public insider, congressional, and 13F disclosures are delayed context—not intraday trade triggers.
+- Public insider, congressional and 13F disclosures are delayed context, not intraday trade triggers.
 - The Intraday Tape surface is sample data and is not a real time-and-sales feed.
 - Outcome percentages are only meaningful with their displayed completed-sample count.
-- The UI remains a large single HTML artifact. This keeps deployment simple, but future modularization should preserve the verified no-build fallback or add an equally reliable build/release process.
+- The UI is a large single HTML file. That keeps deployment simple; any future modularization should keep the verified no-build fallback or an equally reliable release process.
+- When you change it: never commit credentials, cookies, user-submitted Team Ideas, raw private research history, logs or backups; rotate any secret that appears in Git history rather than only deleting the file; and run a secret scan before every push.
 
-## Security and privacy
+## Credits and license
 
-The running desk is private and sits behind sign-in; this repository is its public source. When you change it:
+[MIT License](LICENSE). Public-official disclosures come from the [kadoa-org/congress-trading-monitor](https://github.com/kadoa-org/congress-trading-monitor) dataset; institutional context from SEC Form 13F data.
 
-- never commit credentials or cookies
-- never commit user-submitted Team Ideas
-- never commit raw private research history, logs, or backups
-- rotate any secret that appears in Git history rather than merely deleting the current file
-- review staged content and run a secret scan before every push
+---
 
-## License
-
-MIT. See `LICENSE`.
+<p><img src="docs/readme/fork.svg" width="18" height="18" alt=""> <b>Part of <a href="https://forkthis.ai/">forkthis</a></b> · projects and proofs of concept · <a href="https://forkthis.ai/signaldesk/">SignalDesk’s build note</a></p>
